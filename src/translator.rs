@@ -1,4 +1,5 @@
-//! Перевод YouTube-видео на русский: yt-dlp + ffmpeg + whisper.cpp + Google Translate + edge-tts.
+//! Перевод YouTube-видео на русский: yt-dlp + ffmpeg + whisper.cpp + Google Translate + edge-tts
+//! (с резервным Google Translate TTS, если edge-tts недоступен).
 //! Результат: MP4 с двумя аудиодорожками (оригинал + русская озвучка), SRT (русские и оригинальные),
 //! опционально отдельный файл с заменённой дорожкой (дубляж).
 
@@ -24,6 +25,10 @@ const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/downlo
 const FFMPEG_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const WHISPER_ASSET: &str = "whisper-blas-bin-x64.zip";
 const WHISPER_FALLBACK_URL: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-blas-bin-x64.zip";
+/// Зеркало официальных моделей ggml-org/whisper.cpp в релизе нашего GitHub (доступно из РФ,
+/// когда huggingface.co и hf-mirror.com блокируются провайдером).
+const MODEL_RELEASE_BASE: &str =
+    "https://github.com/mazitov5atbip-source/zapret-manager-rs/releases/download/models-v1/";
 const HF_MODEL_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
 const HF_MIRROR_BASE: &str = "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/";
 pub const CANCELLED: &str = "Отменено пользователем";
@@ -528,6 +533,7 @@ pub fn ensure_model(
     let file = opts.model_file();
     let tmp = mdir.join(format!("{}.download", file));
     let urls = [
+        format!("{}{}", MODEL_RELEASE_BASE, file),
         format!("{}{}", HF_MODEL_BASE, file),
         format!("{}{}", HF_MIRROR_BASE, file),
     ];
@@ -573,13 +579,13 @@ pub fn ensure_model(
                     return Err(e);
                 }
                 last_err = e;
-                if i == 0 {
+                if i + 1 < urls.len() {
                     log(
                         emit,
                         "WARN",
                         format!(
-                            "Не удалось скачать модель с huggingface.co: {}. Пробую зеркало hf-mirror.com…",
-                            last_err
+                            "Не удалось скачать модель с {}: {}. Пробую следующий источник…",
+                            url, last_err
                         ),
                     );
                 }
@@ -998,6 +1004,149 @@ fn synth_retry(
     Err(last)
 }
 
+/// Режет текст на куски не длиннее max_len символов (лимит Google Translate TTS ~200).
+fn split_tts_chunks(text: &str, max_len: usize) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if word.chars().count() > max_len {
+            if !cur.is_empty() {
+                chunks.push(std::mem::take(&mut cur));
+            }
+            let mut piece = String::new();
+            for ch in word.chars() {
+                piece.push(ch);
+                if piece.chars().count() >= max_len {
+                    chunks.push(std::mem::take(&mut piece));
+                }
+            }
+            cur = piece;
+            continue;
+        }
+        let add = if cur.is_empty() { 0 } else { 1 } + word.chars().count();
+        if cur.chars().count() + add > max_len {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Резервный синтез: Google Translate TTS (тот же голос, что в браузерном переводчике).
+/// Нужен, когда edge-tts (speech.platform.bing.com) недоступен из-за блокировки/DPI:
+/// возвращает MP3 (24 кГц моно), склеенный из кусков.
+fn google_tts_once(text: &str, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    let chunks = split_tts_chunks(text, 160);
+    let agent = net::build_agent(UA_BROWSER, Some(20), 8, 20, 3);
+    let mut out: Vec<u8> = Vec::new();
+    for chunk in &chunks {
+        if cancel() {
+            return Err(CANCELLED.to_string());
+        }
+        let q = percent_encode(chunk);
+        let mut last = String::new();
+        let mut ok = false;
+        for host in ["translate.googleapis.com", "translate.google.com"] {
+            let url = format!(
+                "https://{}/translate_tts?ie=UTF-8&client=tw-ob&tl=ru&q={}",
+                host, q
+            );
+            match agent
+                .get(&url)
+                .set("Accept", "*/*")
+                .set("Referer", "https://translate.google.com/")
+                .call()
+            {
+                Ok(resp) => {
+                    let mut data: Vec<u8> = Vec::new();
+                    let r = resp.into_reader().take(4_000_000).read_to_end(&mut data);
+                    if r.is_ok() && data.len() > 500 {
+                        out.extend_from_slice(&data);
+                        ok = true;
+                        break;
+                    }
+                    last = format!("пустой ответ ({} байт)", data.len());
+                }
+                Err(ureq::Error::Status(code, _)) => last = format!("HTTP {}", code),
+                Err(e) => last = format!("сеть: {}", e),
+            }
+        }
+        if !ok {
+            return Err(format!("Google TTS: {}", last));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if out.is_empty() {
+        return Err("Google TTS: пустой текст".to_string());
+    }
+    Ok(out)
+}
+
+fn google_tts_retry(text: &str, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        if cancel() {
+            return Err(CANCELLED.to_string());
+        }
+        match google_tts_once(text, cancel) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                if e == CANCELLED {
+                    return Err(e);
+                }
+                last = e;
+                std::thread::sleep(Duration::from_millis(600 + 700 * attempt as u64));
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Синтез фразы: сначала edge-tts (нейроголос), а если он недоступен — один раз
+/// переключаемся на резервный Google TTS и дальше не тратим время на повторные попытки Edge.
+#[allow(clippy::too_many_arguments)]
+fn synth_phrase(
+    text: &str,
+    voice: &str,
+    rate: i32,
+    edge_dead: &mut bool,
+    fallback_noted: &mut bool,
+    cancel: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(TransEvent),
+) -> Result<Vec<u8>, String> {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !*edge_dead {
+        match synth_retry(&clean, voice, rate, cancel) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                if cancel() || e == CANCELLED {
+                    return Err(CANCELLED.to_string());
+                }
+                *edge_dead = true;
+                if !*fallback_noted {
+                    *fallback_noted = true;
+                    log(
+                        emit,
+                        "WARN",
+                        format!(
+                            "edge-tts недоступен ({}); озвучиваю резервным голосом Google TTS",
+                            e
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    google_tts_retry(&clean, cancel)
+        .map_err(|ge| format!("edge-tts недоступен, {}", ge))
+}
+
 fn write_zeros(w: &mut BufWriter<File>, mut frames: u64, chunk: &[u8]) -> std::io::Result<()> {
     while frames > 0 {
         let n = frames.min(48000) as usize;
@@ -1009,6 +1158,54 @@ fn write_zeros(w: &mut BufWriter<File>, mut frames: u64, chunk: &[u8]) -> std::i
 
 // ------------------------------------------------------------------ pipeline
 
+/// Приводит вставленную пользователем строку к ссылке YouTube: допускает адрес без
+/// схемы (`youtube.com/watch?v=…`, `youtu.be/…`), лишние пробелы/кавычки и текст
+/// вокруг ссылки («Смотри: https://youtu.be/…»).
+pub fn normalize_youtube_url(input: &str) -> Result<String, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("Укажите ссылку на видео YouTube".to_string());
+    }
+    let token = raw
+        .split_whitespace()
+        .find(|w| {
+            let w = w.to_lowercase();
+            w.contains("youtube.com") || w.contains("youtu.be")
+        })
+        .unwrap_or(raw);
+    let token = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '<' | '>' | '(' | ')' | '«' | '»' | ',' | ';' | '!' | '.'
+        )
+    });
+    let mut url = token.to_string();
+    if !url.contains("://") {
+        url = format!("https://{}", url);
+    }
+    let lower = url.to_lowercase();
+    let scheme_ok = lower.starts_with("http://") || lower.starts_with("https://");
+    let after_scheme = lower.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let host_ok = host == "youtu.be"
+        || host.ends_with(".youtu.be")
+        || host == "youtube.com"
+        || host.ends_with(".youtube.com");
+    if !scheme_ok || !host_ok {
+        return Err(format!(
+            "Это не похоже на ссылку YouTube: «{}». Пример: https://www.youtube.com/watch?v=…",
+            raw
+        ));
+    }
+    Ok(url)
+}
+
 /// Полный конвейер: YouTube URL → MP4 с русской дорожкой + SRT.
 pub fn translate_url(
     url: &str,
@@ -1016,10 +1213,7 @@ pub fn translate_url(
     emit: &mut dyn FnMut(TransEvent),
     cancel: &dyn Fn() -> bool,
 ) -> Result<TranslateResult, String> {
-    let url = url.trim();
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Укажите ссылку на видео YouTube (https://…)".to_string());
-    }
+    let url = normalize_youtube_url(url)?;
     log(emit, "INFO", format!("Переводчик: старт для {}", url));
     ensure_sidecars(emit, cancel)?;
     let model = ensure_model(opts, emit, cancel)?;
@@ -1053,7 +1247,7 @@ pub fn translate_url(
             tools_dir().display().to_string(),
             "-o".into(),
             out_tpl.display().to_string(),
-            url.to_string(),
+            url.clone(),
         ];
         let mut last_pct = -1i32;
         let mut on_tail = |tail: &str| {
@@ -1306,13 +1500,19 @@ pub fn translate_url(
             .unwrap_or("голос");
         let total = blocks.len();
         let mut clip_pcms: Vec<PathBuf> = Vec::new();
+        let mut edge_dead = false;
+        let mut fallback_noted = false;
         for i in 0..total {
             if cancel() {
                 return Err(CANCELLED.to_string());
             }
             stage(
                 emit,
-                "Озвучка (edge-tts)…",
+                if edge_dead {
+                    "Озвучка (Google TTS)…"
+                } else {
+                    "Озвучка (edge-tts)…"
+                },
                 Some(i as f32 / total as f32),
                 format!("{}/{} · {}", i + 1, total, voice_label),
             );
@@ -1324,15 +1524,32 @@ pub fn translate_url(
             };
             let window = (next_s - start_s).max(0.8);
             let mp3_path = tmp.join(format!("clip_{:03}.mp3", i));
-            let mp3 = synth_retry(&blocks[i].ru, &opts.voice, 0, cancel)?;
+            let mp3 = synth_phrase(
+                &blocks[i].ru,
+                &opts.voice,
+                0,
+                &mut edge_dead,
+                &mut fallback_noted,
+                cancel,
+                emit,
+            )?;
             fs::write(&mp3_path, &mp3).map_err(|e| e.to_string())?;
             let pcm_path = tmp.join(format!("clip_{:03}.pcm", i));
             let mut frames = decode_to_pcm(&ffmpeg, &mp3_path, &pcm_path, None, cancel)?;
             let mut dur = frames as f64 / 48000.0;
-            if dur > window * 1.12 {
+            if dur > window * 1.12 && !edge_dead {
                 // Сначала ускоряем сам голос (rate) — звучит естественнее, чем atempo.
+                // Google TTS не умеет rate, поэтому для резервного голоса остаётся atempo ниже.
                 let rate = ((((dur / window) - 1.0) * 100.0).ceil() as i32 + 3).clamp(5, 35);
-                if let Ok(mp3b) = synth_retry(&blocks[i].ru, &opts.voice, rate, cancel) {
+                if let Ok(mp3b) = synth_phrase(
+                    &blocks[i].ru,
+                    &opts.voice,
+                    rate,
+                    &mut edge_dead,
+                    &mut fallback_noted,
+                    cancel,
+                    emit,
+                ) {
                     if fs::write(&mp3_path, &mp3b).is_ok() {
                         if let Ok(f2) = decode_to_pcm(&ffmpeg, &mp3_path, &pcm_path, None, cancel) {
                             frames = f2;
@@ -1544,5 +1761,9 @@ pub fn translate_url(
     })();
 
     util::remove_dir_quiet(&tmp);
+    if result.is_err() {
+        // Не оставляем пустую/недособранную папку перевода после ошибки или отмены.
+        util::remove_dir_quiet(&out_dir);
+    }
     result
 }

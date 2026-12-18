@@ -404,7 +404,13 @@ impl WinwsManager {
             )));
         }
 
+        let had_running = self.proc.is_some() || self.any_running();
         self.kill_all("перед запуском");
+        if had_running {
+            // Даём WinDivert освободить фильтр после убитого процесса: без паузы новый
+            // winws2 изредка падал при инициализации с кодом 0xC0000142 (-1073741502).
+            sleep(Duration::from_millis(350));
+        }
         self.ensure_user_lists();
         self.stop_conflicting_service();
 

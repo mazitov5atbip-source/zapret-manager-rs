@@ -192,6 +192,71 @@ pub fn spawn(
         .expect("не удалось запустить поток контроллера")
 }
 
+/// Короткий список непройденных проб для журнала (чтобы и в INFO-логе было видно, что именно упало).
+/// Критичные пробы идут первыми.
+fn failure_brief(report: &Report) -> String {
+    let mut failed: Vec<&crate::probes::ProbeResult> = report
+        .results
+        .iter()
+        .filter(|r| !r.ok && r.critical)
+        .collect();
+    failed.extend(report.results.iter().filter(|r| !r.ok && !r.critical));
+    let total = failed.len();
+    let items: Vec<String> = failed
+        .into_iter()
+        .take(4)
+        .map(|f| {
+            let reason = if !f.error.is_empty() {
+                let r: String = f.error.chars().take(44).collect();
+                r
+            } else if let Some(code) = f.status {
+                format!("HTTP {}", code)
+            } else {
+                "fail".to_string()
+            };
+            format!("{} [{}]", f.name, reason)
+        })
+        .collect();
+    if total == 0 {
+        String::new()
+    } else if total > items.len() {
+        format!(" · не прошли ({}): {}; …", total, items.join("; "))
+    } else {
+        format!(" · не прошли: {}", items.join("; "))
+    }
+}
+
+/// Честное описание результата проверки для статуса/лога активной стратегии.
+fn report_detail(report: &Report) -> String {
+    let mut detail = String::new();
+    if report.critical_ok() {
+        detail.push_str("Discord и YouTube доступны");
+    } else {
+        let failed: Vec<String> = report
+            .results
+            .iter()
+            .filter(|r| r.critical && !r.ok)
+            .map(|r| {
+                if r.error.is_empty() {
+                    r.name.clone()
+                } else {
+                    format!("{}: {}", r.name, r.error)
+                }
+            })
+            .collect();
+        detail.push_str(&format!(
+            "не проходят критичные проверки: {}",
+            failed.join("; ")
+        ));
+    }
+    detail.push_str(&format!(" · {}", report.summary()));
+    let missing = report.missing_services();
+    if !missing.is_empty() {
+        detail.push_str(&format!(" · нет: {}", missing.join(", ")));
+    }
+    detail
+}
+
 fn level_rank(level: &str) -> u8 {
     match level {
         "DEBUG" => 0,
@@ -1272,13 +1337,19 @@ impl Controller {
         );
         let ok = report.ok(settings.min_success_rate);
         self.record(strategy, &report, ok);
+        let brief = if ok {
+            String::new()
+        } else {
+            failure_brief(&report)
+        };
         self.log(
             if ok { "INFO" } else { "WARN" },
             &format!(
-                "{}: {} — {}",
+                "{}: {} — {}{}",
                 strategy.name,
                 report.summary(),
-                if ok { "рабочая" } else { "не прошла" }
+                if ok { "рабочая" } else { "не прошла" },
+                brief
             ),
         );
         for f in report.failures().iter().take(4) {
@@ -1323,16 +1394,17 @@ impl Controller {
 
         let mut detail = RunStatus::Active.label().to_string();
         if let Some(report) = report {
-            detail = format!("Discord и YouTube доступны · {}", report.summary());
+            detail = report_detail(report);
             let missing = report.missing_services();
             if !missing.is_empty() {
-                detail.push_str(&format!(" · нет: {}", missing.join(", ")));
+                let tail = if report.critical_ok() {
+                    "это не мешает обходу YouTube/Discord (для них нужен VPN/прокси)"
+                } else {
+                    "и есть проблемы с основными проверками — см. статус"
+                };
                 self.log(
                     "WARN",
-                    &format!(
-                        "Недоступны: {} — это не мешает обходу YouTube/Discord (для них нужен VPN/прокси)",
-                        missing.join(", ")
-                    ),
+                    &format!("Недоступны: {} — {}", missing.join(", "), tail),
                 );
             }
         }
@@ -1427,7 +1499,9 @@ impl Controller {
         }
         let total = candidates.len();
         let mut working: Vec<(Strategy, Report)> = Vec::new();
-        let mut partial: Vec<(Strategy, Report)> = Vec::new();
+        // (стратегия, отчёт, полная ли проверка была): быстрая проверка — всего 3 пробы,
+        // её нельзя ставить в один ряд с полным отчётом на 26 целей.
+        let mut partial: Vec<(Strategy, Report, bool)> = Vec::new();
 
         for (index, strategy) in candidates.iter().enumerate() {
             if self.cancel() || self.quit.load(Ordering::SeqCst) {
@@ -1472,7 +1546,11 @@ impl Controller {
                 self.record(strategy, &fast, false);
                 self.log(
                     "WARN",
-                    &format!("  быстрая проверка не пройдена: {}", fast.summary()),
+                    &format!(
+                        "  быстрая проверка не пройдена: {}{}",
+                        fast.summary(),
+                        failure_brief(&fast)
+                    ),
                 );
                 for f in fast.failures().iter().take(3) {
                     let reason = if !f.error.is_empty() {
@@ -1484,7 +1562,7 @@ impl Controller {
                     };
                     self.log("DEBUG", &format!("    {}: {}", f.name, reason));
                 }
-                partial.push((strategy.clone(), fast));
+                partial.push((strategy.clone(), fast, false));
                 self.stop_winws();
                 continue;
             }
@@ -1497,12 +1575,18 @@ impl Controller {
             );
             let ok = report.ok(settings.min_success_rate);
             self.record(strategy, &report, ok);
+            let brief = if ok {
+                String::new()
+            } else {
+                failure_brief(&report)
+            };
             self.log(
                 if ok { "INFO" } else { "WARN" },
                 &format!(
-                    "  {} — {}",
+                    "  {} — {}{}",
                     report.summary(),
-                    if ok { "OK" } else { "частично" }
+                    if ok { "OK" } else { "частично" },
+                    brief
                 ),
             );
             if ok {
@@ -1517,7 +1601,7 @@ impl Controller {
                     return;
                 }
             } else {
-                partial.push((strategy.clone(), report.clone()));
+                partial.push((strategy.clone(), report.clone(), true));
             }
             self.stop_winws();
         }
@@ -1532,7 +1616,19 @@ impl Controller {
         }
 
         working.sort_by(|a, b| b.1.score().cmp(&a.1.score()));
-        partial.sort_by(|a, b| b.1.score().cmp(&a.1.score()));
+        // Лучшая частичная: сначала прошедшие все критичные проверки (Discord/YouTube),
+        // затем проверенные полным прогоном, затем по доле успешных целей и оценке.
+        partial.sort_by(|a, b| {
+            let key = |x: &(Strategy, Report, bool)| {
+                (
+                    x.1.critical_ok(),
+                    x.2,
+                    (x.1.success_rate() * 1_000_000.0) as i64,
+                    x.1.score(),
+                )
+            };
+            key(b).cmp(&key(a))
+        });
 
         for (strategy, report) in &working {
             self.log(
@@ -1562,12 +1658,18 @@ impl Controller {
             );
         }
 
-        if let Some((strategy, _report)) = partial.first() {
+        // Пробуем до трёх лучших частичных кандидатов: если первый не запустился или
+        // упал (например, winws2 завершился с 0xC0000142), берём следующего.
+        for (strategy, report, _full) in partial.iter().take(3) {
+            if self.quit.load(Ordering::SeqCst) || self.cancel() {
+                return;
+            }
             self.log(
                 "WARN",
                 &format!(
-                    "Полностью рабочих нет. Пробую лучшую частичную: {}",
-                    strategy.name
+                    "Полностью рабочих нет. Пробую лучшую частичную: {} ({})",
+                    strategy.name,
+                    report.summary()
                 ),
             );
             self.kill_all_now("частичная стратегия");
@@ -1683,9 +1785,10 @@ impl Controller {
             self.log(
                 "WARN",
                 &format!(
-                    "Стратегия {} запущена, но проверка не пройдена: {}",
+                    "Стратегия {} запущена, но проверка не пройдена: {}{}",
                     strategy.name,
-                    report.summary()
+                    report.summary(),
+                    failure_brief(&report)
                 ),
             );
             self.notify(&format!(
@@ -1872,10 +1975,11 @@ impl Controller {
         self.log(
             "WARN",
             &format!(
-                "Проверка целей не пройдена ({}/{}): {}",
+                "Проверка целей не пройдена ({}/{}): {}{}",
                 self.fail_streak,
                 settings.fail_threshold,
-                report.summary()
+                report.summary(),
+                failure_brief(&report)
             ),
         );
         if self.fail_streak >= settings.fail_threshold {

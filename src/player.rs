@@ -606,6 +606,13 @@ impl Player {
                     if pts <= clock + 0.25 {
                         break;
                     }
+                    // Если звук уже закончился, а воспроизведение остановлено на паузе/в конце —
+                    // дальше кадры не нужны, выходим (ffmpeg завершится сам).
+                    if clock_arc.eof.load(Ordering::Relaxed)
+                        && !clock_arc.playing.load(Ordering::Relaxed)
+                    {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_millis(4));
                 }
                 if tx.send((pts, frame)).is_err() {
@@ -703,13 +710,9 @@ impl Player {
             if clock >= self.duration - 0.01
                 || (self.audio.shared.eof.load(Ordering::Relaxed) && buf_empty && clock > 0.1)
             {
+                // Просто останавливаем воспроизведение; часы не сбрасываем, чтобы видеопоток
+                // корректно дошёл до конца и процесс ffmpeg завершился сам.
                 self.audio.shared.playing.store(false, Ordering::SeqCst);
-                self.clock_base = self.duration;
-                self.audio.shared.clock_frames.store(0, Ordering::SeqCst);
-                // Показываем последний доступный кадр
-                if let Some(frame) = self.backlog.pop_back().map(|(_, f)| f) {
-                    self.set_frame(&frame);
-                }
             }
         } else if self.backlog.is_empty() {
             // пауза: кадр не меняем

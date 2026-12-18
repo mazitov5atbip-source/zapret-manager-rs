@@ -636,9 +636,16 @@ impl Player {
         if self.playing() {
             self.audio.shared.playing.store(false, Ordering::SeqCst);
         } else {
-            if self.audio.shared.eof.load(Ordering::Relaxed)
-                && self.audio.shared.buf.lock().map(|b| b.is_empty()).unwrap_or(true)
-            {
+            let at_end = self.current_time() >= self.duration - 0.05
+                || (self.audio.shared.eof.load(Ordering::Relaxed)
+                    && self
+                        .audio
+                        .shared
+                        .buf
+                        .lock()
+                        .map(|b| b.is_empty())
+                        .unwrap_or(true));
+            if at_end {
                 let _ = self.start_pipeline(0.0);
             }
             self.audio.shared.playing.store(true, Ordering::SeqCst);
@@ -710,9 +717,10 @@ impl Player {
             if clock >= self.duration - 0.01
                 || (self.audio.shared.eof.load(Ordering::Relaxed) && buf_empty && clock > 0.1)
             {
-                // Просто останавливаем воспроизведение; часы не сбрасываем, чтобы видеопоток
-                // корректно дошёл до конца и процесс ffmpeg завершился сам.
-                self.audio.shared.playing.store(false, Ordering::SeqCst);
+                // Останавливаем воспроизведение и сразу завершаем процессы/потоки ffmpeg,
+                // чтобы после конца ролика не оставалось «висящих» ffmpeg.exe.
+                // Позиция (clock_base + clock_frames) сохраняется, повторный «Играть» начнёт с нуля.
+                self.stop();
             }
         } else if self.backlog.is_empty() {
             // пауза: кадр не меняем

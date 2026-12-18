@@ -1,6 +1,6 @@
 # Zapret Manager RS (Rust)
 
-Менеджер стратегий zapret для Windows: **один exe (~8 МБ)**, без Python. Использует уже установленную папку zapret (`winws.exe` / `winws2.exe`, `general*.bat`, `lists`, `lua`, `utils`); BCU, Discord, yt-dlp, ffmpeg, whisper.cpp и модели скачиваются только по кнопке. Текущая версия — **0.3.2**.
+Менеджер стратегий zapret для Windows: **один exe (~8 МБ)**, без Python. Использует уже установленную папку zapret (`winws.exe` / `winws2.exe`, `general*.bat`, `lists`, `lua`, `utils`); BCU, Discord, yt-dlp, ffmpeg, whisper.cpp и модели скачиваются только по кнопке. Текущая версия — **0.3.3**.
 
 ## Установка
 

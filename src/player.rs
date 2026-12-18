@@ -521,18 +521,29 @@ impl Player {
                 for chunk in raw[..n].chunks_exact(4) {
                     samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
-                // ждём, пока буфер освободится (пауза/медленный вывод)
-                loop {
+                // Ждём, пока в буфере освободится место (пауза/медленный вывод).
+                // Докидываем только то, что помещается в max_buf, и не дублируем сэмплы:
+                // иначе при переполнении буфер растёт без ограничения (утечка памяти и
+                // «замедление» часов воспроизведения).
+                let mut pending: Vec<f32> = samples;
+                while !pending.is_empty() {
                     if shared.gen.load(Ordering::Relaxed) != my_gen {
                         return;
                     }
+                    let mut done = false;
                     if let Ok(mut buf) = shared.buf.lock() {
-                        buf.extend(samples.iter().copied());
-                        if buf.len() <= max_buf {
-                            break;
+                        let space = max_buf.saturating_sub(buf.len());
+                        if space > 0 {
+                            let take = space.min(pending.len());
+                            buf.extend(pending[..take].iter().copied());
+                            pending.drain(..take);
                         }
+                        done = pending.is_empty();
                     }
-                    std::thread::sleep(Duration::from_millis(15));
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }));

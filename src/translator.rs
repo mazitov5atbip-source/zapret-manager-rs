@@ -18,6 +18,7 @@ use crate::net;
 use crate::paths;
 use crate::tts;
 use crate::util;
+use crate::yandex;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const UA_BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -35,7 +36,9 @@ pub const CANCELLED: &str = "Отменено пользователем";
 
 #[derive(Clone, Debug)]
 pub struct TranslateOptions {
-    /// "turbo" (качество, ~548 МБ) или "small" (быстрее, ~466 МБ).
+    /// Движок: "yandex" (нейроозвучка Яндекса, быстро) или "whisper" (Whisper + Google, запасной).
+    pub engine: String,
+    /// "turbo" (качество, ~548 МБ) или "small" (быстрее, ~466 МБ) — только для whisper.
     pub model: String,
     pub voice: String,
     pub dub_file: bool,
@@ -44,6 +47,7 @@ pub struct TranslateOptions {
 impl Default for TranslateOptions {
     fn default() -> Self {
         Self {
+            engine: "yandex".to_string(),
             model: "turbo".to_string(),
             voice: tts::DEFAULT_VOICE.to_string(),
             dub_file: false,
@@ -410,10 +414,11 @@ fn whisper_asset_url() -> Option<String> {
     None
 }
 
-/// Скачивает недостающие sidecar-программы: yt-dlp.exe, ffmpeg.exe/ffprobe.exe, whisper.cpp.
+/// Скачивает недостающие sidecar-программы: yt-dlp.exe, ffmpeg.exe/ffprobe.exe и (при необходимости) whisper.cpp.
 pub fn ensure_sidecars(
     emit: &mut dyn FnMut(TransEvent),
     cancel: &dyn Fn() -> bool,
+    need_whisper: bool,
 ) -> Result<(), String> {
     let tools = tools_dir();
     fs::create_dir_all(&tools).map_err(|e| e.to_string())?;
@@ -486,8 +491,8 @@ pub fn ensure_sidecars(
         log(emit, "INFO", "Переводчик: ffmpeg/ffprobe готовы");
     }
 
-    // whisper.cpp (CPU BLAS сборка)
-    if whisper_exe().is_none() {
+    // whisper.cpp (CPU BLAS сборка) — нужен только запасному движку Whisper
+    if need_whisper && whisper_exe().is_none() {
         log(
             emit,
             "INFO",
@@ -1206,7 +1211,630 @@ pub fn normalize_youtube_url(input: &str) -> Result<String, String> {
     Ok(url)
 }
 
+/// Достаёт ID видео YouTube из ссылки (youtu.be/ID, watch?v=ID, shorts/ID, embed/ID, live/ID).
+pub fn youtube_video_id(url: &str) -> Option<String> {
+    let cleaned = normalize_youtube_url(url).ok()?;
+    let lower = cleaned.to_lowercase();
+    let after_lower = lower.split_once("://").map(|(_, r)| r).unwrap_or(&lower);
+    let host = after_lower.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+    let after_orig = cleaned
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(&cleaned);
+    let rest = after_orig.split_once('/').map(|(_, r)| r).unwrap_or("");
+    let is_short = host == "youtu.be" || host.ends_with(".youtu.be");
+    let candidate = if is_short {
+        rest.split(['?', '#', '/']).next().unwrap_or("")
+    } else if host == "youtube.com" || host.ends_with(".youtube.com") {
+        let path = rest.split(['?', '#']).next().unwrap_or("");
+        let query = rest.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let query = query.split('#').next().unwrap_or("");
+        let mut segs = path.split('/');
+        let first = segs.next().unwrap_or("");
+        if first == "watch" {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("v="))
+                .unwrap_or("")
+        } else if ["shorts", "embed", "live", "v", "e"].contains(&first) {
+            segs.next().unwrap_or("")
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    let id: String = candidate
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if (6..=20).contains(&id.len()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Скачивает видео с YouTube (≤720p, приоритет H.264/MP4) во временную папку.
+fn download_video_source(
+    ytdlp: &Path,
+    url: &str,
+    tmp: &Path,
+    emit: &mut dyn FnMut(TransEvent),
+    cancel: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    stage(emit, "Скачивание видео с YouTube…", None, "yt-dlp");
+    let out_tpl = tmp.join("source.%(ext)s");
+    let args: Vec<String> = vec![
+        "--no-playlist".into(),
+        "--no-warnings".into(),
+        "--newline".into(),
+        "-f".into(),
+        "bv*[ext=mp4][vcodec^=avc1][height<=720]+ba[ext=m4a]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b".into(),
+        "--merge-output-format".into(),
+        "mp4".into(),
+        "--ffmpeg-location".into(),
+        tools_dir().display().to_string(),
+        "-o".into(),
+        out_tpl.display().to_string(),
+        url.to_string(),
+    ];
+    let mut last_pct = -1i32;
+    let mut on_tail = |tail: &str| {
+        if let Some(p) = last_percent(tail) {
+            let pct = (p * 100.0) as i32;
+            if pct / 2 != last_pct / 2 {
+                last_pct = pct;
+                emit(TransEvent::Stage {
+                    name: "Скачивание видео с YouTube…",
+                    frac: Some(p),
+                    detail: format!("yt-dlp: {}%", pct),
+                });
+            }
+        }
+    };
+    let (code, text) = run_capture(ytdlp, &args, None, 1800, cancel, Some(&mut on_tail))?;
+    if code != 0 {
+        return Err(format!(
+            "yt-dlp завершился с ошибкой (код {}): {}",
+            code,
+            tail_text(&text, 500)
+        ));
+    }
+    let source = ["mp4", "mkv", "webm", "mov"]
+        .iter()
+        .map(|ext| tmp.join(format!("source.{}", ext)))
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("yt-dlp не создал файл видео: {}", tail_text(&text, 400)))?;
+    log(emit, "INFO", format!("Видео скачано: {}", source.display()));
+    Ok(source)
+}
+
+/// Название и длительность видео через yt-dlp (нужны Яндексу для запроса перевода).
+fn fetch_video_meta(ytdlp: &Path, url: &str, cancel: &dyn Fn() -> bool) -> (String, f64) {
+    const SEP: &str = "|||YTSEP|||";
+    let args: Vec<String> = vec![
+        "--no-playlist".into(),
+        "--no-warnings".into(),
+        "--skip-download".into(),
+        "--print".into(),
+        format!("%(title)s{}%(duration)s", SEP),
+        url.to_string(),
+    ];
+    if let Ok((0, text)) = run_capture(ytdlp, &args, None, 90, cancel, None) {
+        if let Some(line) = text.lines().rev().find(|l| l.contains(SEP)) {
+            if let Some((title, dur)) = line.split_once(SEP) {
+                let d = dur.trim().parse::<f64>().unwrap_or(0.0);
+                let title: String = title.trim().chars().take(200).collect();
+                return (title, if d.is_finite() && d > 0.5 { d } else { 310.0 });
+            }
+        }
+    }
+    (String::new(), 310.0)
+}
+
+/// Перевод и нейроозвучка через Яндекс (как в Яндекс Браузере): видео + отдельная русская
+/// дорожка без примеси оригинала + субтитры Яндекса (если есть).
+pub fn translate_via_yandex(
+    url: &str,
+    opts: &TranslateOptions,
+    emit: &mut dyn FnMut(TransEvent),
+    cancel: &dyn Fn() -> bool,
+) -> Result<TranslateResult, String> {
+    let video_id = youtube_video_id(url).ok_or("не удалось определить ID видео YouTube")?;
+    let canonical = format!("https://youtu.be/{}", video_id);
+    ensure_sidecars(emit, cancel, false)?;
+    let ytdlp = yt_dlp_path();
+    let ffmpeg = ffmpeg_path();
+    let ffprobe = ffprobe_path();
+    if cancel() {
+        return Err(CANCELLED.to_string());
+    }
+    stage(emit, "Яндекс: подготовка…", None, "yt-dlp");
+    let (title, meta_duration) = fetch_video_meta(&ytdlp, url, cancel);
+    if cancel() {
+        return Err(CANCELLED.to_string());
+    }
+    if !title.is_empty() {
+        log(
+            emit,
+            "INFO",
+            format!("Яндекс: видео «{}» (~{:.0} с)", title, meta_duration),
+        );
+    }
+
+    let stamp = util::now_stamp();
+    let tmp = translations_dir().join(format!(".tmp-{}", stamp));
+    let out_dir = translations_dir().join(&stamp);
+    let _ = fs::create_dir_all(&tmp);
+    let _ = fs::create_dir_all(&out_dir);
+
+    let result: Result<TranslateResult, String> = (|| {
+        // 1. Видео
+        let source = download_video_source(&ytdlp, url, &tmp, emit, cancel)?;
+        let probed = probe_duration(&ffprobe, &source).unwrap_or(0.0);
+        let duration = if probed > 0.5 { probed } else { meta_duration };
+        log(emit, "INFO", format!("Длительность видео: {:.1} с", duration));
+
+        // 2. Запрос перевода в Яндекс и ожидание озвучки
+        stage(emit, "Яндекс: перевод и озвучка…", Some(0.25), "yandex");
+        let mut audio_uploaded = false;
+        let mut err_streak = 0u32;
+        let mut partial_url: Option<String> = None;
+        let mut detected_lang: Option<String> = None;
+        let loop_started = Instant::now();
+        let mut polls = 0u32;
+        let ya_url: String = loop {
+            if cancel() {
+                return Err(CANCELLED.to_string());
+            }
+            if loop_started.elapsed() > Duration::from_secs(1500) {
+                if let Some(u) = partial_url.take() {
+                    log(
+                        emit,
+                        "WARN",
+                        "Яндекс: полный перевод не готов за 25 минут — использую доступную часть озвучки",
+                    );
+                    break u;
+                }
+                return Err("Яндекс: превышено время ожидания перевода (25 мин)".to_string());
+            }
+            // firstRequest всегда true: при false Яндекс сейчас отвечает HTTP 400.
+            let resp = match yandex::translate_video(
+                &canonical,
+                duration,
+                "en",
+                "ru",
+                &title,
+                true,
+            ) {
+                Ok(r) => {
+                    err_streak = 0;
+                    r
+                }
+                Err(e) => {
+                    if cancel() {
+                        return Err(CANCELLED.to_string());
+                    }
+                    err_streak += 1;
+                    // Сразу после загрузки аудио Яндекс может короткое время отвечать 400 —
+                    // повторяем запрос статуса несколько раз.
+                    if audio_uploaded && err_streak <= 6 {
+                        if err_streak <= 2 {
+                            yandex::reset_session();
+                        }
+                        log(
+                            emit,
+                            "WARN",
+                            format!("Яндекс: статус недоступен ({}), повтор через 3 с…", e),
+                        );
+                        if !yandex::sleep_cancellable(3.0, cancel) {
+                            return Err(CANCELLED.to_string());
+                        }
+                        continue;
+                    }
+                    return Err(format!("Яндекс: {}", e));
+                }
+            };
+            if let Some(l) = &resp.language {
+                if !l.is_empty() {
+                    detected_lang = Some(l.clone());
+                }
+            }
+            polls += 1;
+            match resp.status {
+                yandex::ST_FINISHED => {
+                    let u = resp.url.clone().ok_or_else(|| {
+                        "Яндекс: перевод готов, но ссылка на озвучку не получена".to_string()
+                    })?;
+                    break u;
+                }
+                yandex::ST_PART_CONTENT => {
+                    if let Some(u) = &resp.url {
+                        partial_url = Some(u.clone());
+                    }
+                    let rem = resp.remaining_time.unwrap_or(0);
+                    if rem <= 0 || polls > 80 {
+                        let u = partial_url.clone().ok_or_else(|| {
+                            "Яндекс: ссылка на озвучку не получена".to_string()
+                        })?;
+                        log(
+                            emit,
+                            "WARN",
+                            "Яндекс: доступна только часть озвучки (первые ~10 минут видео)",
+                        );
+                        break u;
+                    }
+                    let wait = rem.clamp(3, 10) as f64;
+                    stage(
+                        emit,
+                        "Яндекс: перевод и озвучка…",
+                        Some(0.6),
+                        format!("готово частично, ждём полный перевод (~{} с)", rem.max(0)),
+                    );
+                    if !yandex::sleep_cancellable(wait, cancel) {
+                        return Err(CANCELLED.to_string());
+                    }
+                }
+                yandex::ST_WAITING | yandex::ST_LONG_WAITING => {
+                    let rem = resp.remaining_time.unwrap_or(10);
+                    let wait = rem.clamp(3, 10) as f64;
+                    let mut frac: f32 = 0.45;
+                    if duration > 0.5 && rem > 0 {
+                        frac = (1.0 - (rem as f32 / duration as f32)).clamp(0.1, 0.9);
+                    }
+                    stage(
+                        emit,
+                        "Яндекс: перевод и озвучка…",
+                        Some(frac),
+                        format!("осталось ~{} с", rem.max(0)),
+                    );
+                    if !yandex::sleep_cancellable(wait, cancel) {
+                        return Err(CANCELLED.to_string());
+                    }
+                }
+                yandex::ST_AUDIO_REQUESTED => {
+                    if audio_uploaded {
+                        if !yandex::sleep_cancellable(4.0, cancel) {
+                            return Err(CANCELLED.to_string());
+                        }
+                        continue;
+                    }
+                    if resp.translation_id.is_empty() {
+                        return Err("Яндекс: не получен идентификатор перевода".to_string());
+                    }
+                    // Яндекс просит исходное аудио (новые видео): скачиваем и отправляем чанками.
+                    stage(
+                        emit,
+                        "Яндекс: скачивание исходного аудио…",
+                        Some(0.3),
+                        "yt-dlp",
+                    );
+                    let adir = tmp.join("audio_src");
+                    let _ = fs::create_dir_all(&adir);
+                    let args: Vec<String> = vec![
+                        "--no-playlist".into(),
+                        "--no-warnings".into(),
+                        "-f".into(),
+                        "bestaudio[ext=m4a]/bestaudio".into(),
+                        "-o".into(),
+                        adir.join("audio.%(ext)s").display().to_string(),
+                        canonical.clone(),
+                    ];
+                    let (code, text) = run_capture(&ytdlp, &args, None, 1800, cancel, None)?;
+                    if code != 0 {
+                        return Err(format!(
+                            "yt-dlp (аудио для Яндекса): {}",
+                            tail_text(&text, 300)
+                        ));
+                    }
+                    let audio_path = fs::read_dir(&adir)
+                        .ok()
+                        .and_then(|rd| {
+                            rd.filter_map(|e| e.ok().map(|e| e.path())).find(|p| {
+                                p.is_file()
+                                    && !p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().contains("part"))
+                                        .unwrap_or(false)
+                            })
+                        })
+                        .ok_or("не найден скачанный аудиофайл для Яндекса")?;
+                    let audio_bytes = fs::read(&audio_path).map_err(|e| format!("аудио: {}", e))?;
+                    log(
+                        emit,
+                        "INFO",
+                        format!(
+                            "Яндекс: отправка исходного аудио ({:.1} МБ)…",
+                            audio_bytes.len() as f64 / 1048576.0
+                        ),
+                    );
+                    let mut last_bucket = -1i32;
+                    let mut on_up = |done: usize, total: usize| -> bool {
+                        if cancel() {
+                            return false;
+                        }
+                        let f = done as f32 / total.max(1) as f32;
+                        let bucket = (f * 100.0) as i32;
+                        if bucket / 2 != last_bucket / 2 {
+                            last_bucket = bucket;
+                            emit(TransEvent::Stage {
+                                name: "Яндекс: отправка аудио…",
+                                frac: Some(f),
+                                detail: format!(
+                                    "{:.1} / {:.1} МБ",
+                                    done as f64 / 1048576.0,
+                                    total as f64 / 1048576.0
+                                ),
+                            });
+                        }
+                        true
+                    };
+                    yandex::upload_audio(&canonical, &resp.translation_id, &audio_bytes, &mut on_up)
+                        .map_err(|e| {
+                            if e == yandex::CANCELLED {
+                                CANCELLED.to_string()
+                            } else {
+                                format!("загрузка аудио в Яндекс: {}", e)
+                            }
+                        })?;
+                    let _ = fs::remove_file(&audio_path);
+                    audio_uploaded = true;
+                    yandex::reset_session();
+                    log(
+                        emit,
+                        "INFO",
+                        "Яндекс: аудио отправлено, сервер переводит и озвучивает видео…",
+                    );
+                    if !yandex::sleep_cancellable(3.0, cancel) {
+                        return Err(CANCELLED.to_string());
+                    }
+                }
+                yandex::ST_SESSION_REQUIRED => {
+                    return Err("Яндекс требует вход в аккаунт (SESSION_REQUIRED)".to_string());
+                }
+                yandex::ST_FAILED => {
+                    let msg = resp.message.clone().unwrap_or_default();
+                    return Err(format!(
+                        "Яндекс не смог перевести видео{}",
+                        if msg.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", msg)
+                        }
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "Яндекс: неизвестный статус {}{}",
+                        other,
+                        resp.message
+                            .map(|m| format!(" ({})", m))
+                            .unwrap_or_default()
+                    ));
+                }
+            }
+        };
+
+        // 3. Скачивание озвучки
+        stage(emit, "Яндекс: скачивание озвучки…", Some(0.85), "yandex");
+        let ya_mp3 = tmp.join("yandex_voice.mp3");
+        {
+            let mut last_bucket = -1i32;
+            let mut on_dl = |received: u64, total: u64| -> bool {
+                if cancel() {
+                    return false;
+                }
+                let bucket = (received / (256 * 1024)) as i32;
+                if bucket != last_bucket {
+                    last_bucket = bucket;
+                    let frac = if total > 0 {
+                        Some((received as f32 / total as f32).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    let detail = if total > 0 {
+                        format!(
+                            "{:.1} / {:.1} МБ",
+                            received as f64 / 1048576.0,
+                            total as f64 / 1048576.0
+                        )
+                    } else {
+                        format!("{:.1} МБ", received as f64 / 1048576.0)
+                    };
+                    emit(TransEvent::Stage {
+                        name: "Яндекс: скачивание озвучки…",
+                        frac,
+                        detail,
+                    });
+                }
+                true
+            };
+            match net::download_file(&ya_url, &ya_mp3, UA_BROWSER, 900, &mut on_dl) {
+                Ok(_) => {}
+                Err(e) => {
+                    if e.contains("тменено") || cancel() {
+                        return Err(CANCELLED.to_string());
+                    }
+                    return Err(format!("скачивание озвучки Яндекса: {}", e));
+                }
+            }
+        }
+        if fs::metadata(&ya_mp3).map(|m| m.len()).unwrap_or(0) < 1000 {
+            return Err("Яндекс вернул пустой аудиофайл".to_string());
+        }
+
+        // 4. Субтитры Яндекса (русские и оригинальные), если доступны
+        stage(emit, "Скачивание субтитров…", Some(0.92), "yandex");
+        let lang = detected_lang.clone().unwrap_or_else(|| "en".to_string());
+        match yandex::get_subtitles(&canonical, &lang) {
+            Ok(subs) if !subs.waiting && !subs.tracks.is_empty() => {
+                let mut have_ru = false;
+                if let Some(ru) = subs
+                    .tracks
+                    .iter()
+                    .find(|t| t.translated_language == "ru" && !t.translated_url.is_empty())
+                {
+                    match yandex::fetch_text(&ru.translated_url, 30)
+                        .and_then(|j| yandex::subtitles_json_to_srt(&j))
+                    {
+                        Ok(srt) if !srt.trim().is_empty() => {
+                            let _ = fs::write(out_dir.join("video.ru.srt"), srt);
+                            have_ru = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => log(emit, "DEBUG", format!("Субтитры Яндекс (ru): {}", e)),
+                    }
+                }
+                let orig = subs
+                    .tracks
+                    .iter()
+                    .find(|t| t.translated_language == lang && !t.translated_url.is_empty())
+                    .or_else(|| {
+                        subs.tracks
+                            .iter()
+                            .find(|t| t.language == lang && !t.translated_url.is_empty())
+                    });
+                let mut have_orig = false;
+                if let Some(o) = orig {
+                    match yandex::fetch_text(&o.translated_url, 30)
+                        .and_then(|j| yandex::subtitles_json_to_srt(&j))
+                    {
+                        Ok(srt) if !srt.trim().is_empty() => {
+                            let _ = fs::write(out_dir.join("video.orig.srt"), srt);
+                            have_orig = true;
+                        }
+                        Ok(_) => {}
+                        Err(e) => log(emit, "DEBUG", format!("Субтитры Яндекс (orig): {}", e)),
+                    }
+                }
+                if have_ru || have_orig {
+                    log(emit, "INFO", "Субтитры Яндекса сохранены");
+                }
+            }
+            Ok(_) => log(emit, "DEBUG", "Субтитры Яндекса ещё не готовы"),
+            Err(e) => log(emit, "DEBUG", format!("Субтитры Яндекса недоступны: {}", e)),
+        }
+
+        // 5. Финальный MP4: видео + Оригинал + Русский перевод (Яндекс), без примеси оригинала
+        stage(emit, "Сборка MP4 (2 аудиодорожки)…", Some(0.95), "mux");
+        let video_out = out_dir.join("video.mp4");
+        let build_mux = |orig_audio_copy: bool, cancel: &dyn Fn() -> bool| -> Result<(i32, String), String> {
+            let mut args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-y".into(),
+                "-i".into(),
+                source.display().to_string(),
+                "-i".into(),
+                ya_mp3.display().to_string(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "0:a:0".into(),
+                "-map".into(),
+                "1:a:0".into(),
+                "-c:v".into(),
+                "copy".into(),
+            ];
+            if orig_audio_copy {
+                args.extend(["-c:a:0".into(), "copy".into()]);
+            } else {
+                args.extend(["-c:a:0".into(), "aac".into(), "-b:a:0".into(), "192k".into()]);
+            }
+            args.extend([
+                "-c:a:1".into(),
+                "aac".into(),
+                "-b:a:1".into(),
+                "192k".into(),
+                "-metadata:s:a:0".into(),
+                "title=Оригинал".into(),
+                "-metadata:s:a:1".into(),
+                "language=rus".into(),
+                "-metadata:s:a:1".into(),
+                "title=Русский перевод (Яндекс)".into(),
+                "-disposition:a:0".into(),
+                "default".into(),
+                "-disposition:a:1".into(),
+                "0".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                video_out.display().to_string(),
+            ]);
+            run_capture(&ffmpeg, &args, None, 1800, cancel, None)
+        };
+        let (mut code, mut text) = build_mux(true, cancel)?;
+        if code != 0 {
+            log(
+                emit,
+                "WARN",
+                format!(
+                    "Копирование оригинальной дорожки не удалось ({}), перекодирую её в AAC…",
+                    tail_text(&text, 160)
+                ),
+            );
+            let (code2, text2) = build_mux(false, cancel)?;
+            code = code2;
+            text = text2;
+        }
+        if code != 0 {
+            return Err(format!("ffmpeg (сборка MP4): {}", tail_text(&text, 400)));
+        }
+
+        if opts.dub_file {
+            stage(emit, "Сборка файла-дубляжа…", Some(0.98), "dub");
+            let dub_out = out_dir.join("video.dub.mp4");
+            let args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-y".into(),
+                "-i".into(),
+                source.display().to_string(),
+                "-i".into(),
+                ya_mp3.display().to_string(),
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "1:a:0".into(),
+                "-c:v".into(),
+                "copy".into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                "192k".into(),
+                "-metadata:s:a:0".into(),
+                "language=rus".into(),
+                "-metadata:s:a:0".into(),
+                "title=Русский перевод (Яндекс)".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                dub_out.display().to_string(),
+            ];
+            let (code, text) = run_capture(&ffmpeg, &args, None, 1800, cancel, None)?;
+            if code != 0 {
+                log(
+                    emit,
+                    "WARN",
+                    format!("Не удалось собрать файл-дубляж: {}", tail_text(&text, 200)),
+                );
+            }
+        }
+
+        log(emit, "INFO", format!("Готово: {}", video_out.display()));
+        Ok(TranslateResult::from_video(&video_out))
+    })();
+
+    util::remove_dir_quiet(&tmp);
+    if result.is_err() {
+        util::remove_dir_quiet(&out_dir);
+    }
+    result
+}
+
 /// Полный конвейер: YouTube URL → MP4 с русской дорожкой + SRT.
+/// По умолчанию сначала пробует Яндекс (нейроозвучка), при неудаче — Whisper + Google Translate.
 pub fn translate_url(
     url: &str,
     opts: &TranslateOptions,
@@ -1215,7 +1843,26 @@ pub fn translate_url(
 ) -> Result<TranslateResult, String> {
     let url = normalize_youtube_url(url)?;
     log(emit, "INFO", format!("Переводчик: старт для {}", url));
-    ensure_sidecars(emit, cancel)?;
+    if opts.engine.trim().to_lowercase() != "whisper" {
+        match translate_via_yandex(&url, opts, emit, cancel) {
+            Ok(res) => return Ok(res),
+            Err(e) if e == CANCELLED => return Err(e),
+            Err(e) => {
+                if cancel() {
+                    return Err(CANCELLED.to_string());
+                }
+                log(
+                    emit,
+                    "WARN",
+                    format!(
+                        "Яндекс-перевод не удался ({}). Пробую запасной вариант: Whisper + Google Translate…",
+                        e
+                    ),
+                );
+            }
+        }
+    }
+    ensure_sidecars(emit, cancel, true)?;
     let model = ensure_model(opts, emit, cancel)?;
     let ytdlp = yt_dlp_path();
     let ffmpeg = ffmpeg_path();
@@ -1233,50 +1880,7 @@ pub fn translate_url(
 
     let result: Result<TranslateResult, String> = (|| {
         // 1. Скачивание видео
-        stage(emit, "Скачивание видео с YouTube…", None, "yt-dlp");
-        let out_tpl = tmp.join("source.%(ext)s");
-        let args: Vec<String> = vec![
-            "--no-playlist".into(),
-            "--no-warnings".into(),
-            "--newline".into(),
-            "-f".into(),
-            "bv*[ext=mp4][vcodec^=avc1][height<=720]+ba[ext=m4a]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/b".into(),
-            "--merge-output-format".into(),
-            "mp4".into(),
-            "--ffmpeg-location".into(),
-            tools_dir().display().to_string(),
-            "-o".into(),
-            out_tpl.display().to_string(),
-            url.clone(),
-        ];
-        let mut last_pct = -1i32;
-        let mut on_tail = |tail: &str| {
-            if let Some(p) = last_percent(tail) {
-                let pct = (p * 100.0) as i32;
-                if pct / 2 != last_pct / 2 {
-                    last_pct = pct;
-                    emit(TransEvent::Stage {
-                        name: "Скачивание видео с YouTube…",
-                        frac: Some(p),
-                        detail: format!("yt-dlp: {}%", pct),
-                    });
-                }
-            }
-        };
-        let (code, text) = run_capture(&ytdlp, &args, None, 1800, cancel, Some(&mut on_tail))?;
-        if code != 0 {
-            return Err(format!(
-                "yt-dlp завершился с ошибкой (код {}): {}",
-                code,
-                tail_text(&text, 500)
-            ));
-        }
-        let source = ["mp4", "mkv", "webm", "mov"]
-            .iter()
-            .map(|ext| tmp.join(format!("source.{}", ext)))
-            .find(|p| p.is_file())
-            .ok_or_else(|| format!("yt-dlp не создал файл видео: {}", tail_text(&text, 400)))?;
-        log(emit, "INFO", format!("Видео скачано: {}", source.display()));
+        let source = download_video_source(&ytdlp, &url, &tmp, emit, cancel)?;
         let duration = probe_duration(&ffprobe, &source)?;
         if duration < 0.5 {
             return Err("Слишком короткое видео".to_string());
@@ -1618,37 +2222,9 @@ pub fn translate_url(
             w.flush().map_err(io)?;
         }
 
-        // 8. Русская дорожка: голос + тихий оригинал фоном (музыка/атмосфера)
-        stage(emit, "Сведение русской дорожки…", None, "amix");
-        let ru_track = tmp.join("ru_track.wav");
-        let args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-y".into(),
-            "-i".into(),
-            source.display().to_string(),
-            "-i".into(),
-            voice_wav.display().to_string(),
-            "-filter_complex".into(),
-            "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.14[bed];[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo[voice];[voice][bed]amix=inputs=2:duration=first:normalize=0[ru]".into(),
-            "-map".into(),
-            "[ru]".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "2".into(),
-            "-c:a".into(),
-            "pcm_s16le".into(),
-            ru_track.display().to_string(),
-        ];
-        let (code, text) = run_capture(&ffmpeg, &args, None, 900, cancel, None)?;
-        if code != 0 {
-            return Err(format!(
-                "ffmpeg (сведение дорожки): {}",
-                tail_text(&text, 300)
-            ));
-        }
+        // 8. Русская дорожка = только голос перевода (оригинал не подмешиваем, чтобы не было
+        // слышно оригинальную речь; оригинал остаётся отдельной дорожкой «Оригинал»).
+        let ru_track = voice_wav;
 
         // 9. Финальный MP4 с двумя дорожками
         stage(emit, "Сборка MP4 (2 аудиодорожки)…", None, "mux");

@@ -40,6 +40,8 @@ pub struct Settings {
     pub excluded_sites: Vec<String>,
     pub log_level: String,
     pub log_keep_days: u64,
+    /// Переводчик YouTube: движок ("yandex" — нейроозвучка Яндекса, "whisper" — Whisper + Google).
+    pub tr_engine: String,
     /// Переводчик YouTube: модель Whisper ("turbo" / "small").
     pub tr_model: String,
     /// Голос edge-tts (ru-RU-DmitryNeural / ru-RU-SvetlanaNeural).
@@ -69,6 +71,7 @@ impl Default for Settings {
             excluded_sites: Vec::new(),
             log_level: "INFO".to_string(),
             log_keep_days: 14,
+            tr_engine: "yandex".to_string(),
             tr_model: "turbo".to_string(),
             tr_voice: crate::tts::DEFAULT_VOICE.to_string(),
             tr_dub_file: false,
@@ -130,6 +133,12 @@ impl Settings {
             "INFO".to_string()
         };
         self.log_keep_days = self.log_keep_days.clamp(1, 365);
+        let engine = self.tr_engine.trim().to_lowercase();
+        self.tr_engine = if engine == "whisper" {
+            "whisper".to_string()
+        } else {
+            "yandex".to_string()
+        };
         if self.tr_model != "small" {
             self.tr_model = "turbo".to_string();
         }

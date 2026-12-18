@@ -38,6 +38,7 @@ pub struct ManagerApp {
     show_tools: bool,
     show_translator: bool,
     tr_url: String,
+    tr_engine: String,
     tr_model: String,
     tr_voice: String,
     tr_dub: bool,
@@ -62,6 +63,7 @@ impl ManagerApp {
     ) -> Self {
         install_fonts(&cc.egui_ctx);
         let draft = state.lock().map(|s| s.settings.clone()).unwrap_or_default();
+        let tr_engine = draft.tr_engine.clone();
         let tr_model = draft.tr_model.clone();
         let tr_voice = draft.tr_voice.clone();
         let tr_dub = draft.tr_dub_file;
@@ -99,6 +101,7 @@ impl ManagerApp {
             show_tools: false,
             show_translator: std::env::args().any(|a| a == "--translator"),
             tr_url,
+            tr_engine,
             tr_model,
             tr_voice,
             tr_dub,
@@ -1334,8 +1337,73 @@ impl ManagerApp {
                         start_translate = true;
                     }
                 });
-                if start_translate && !snap.busy && !self.tr_url.trim().is_empty() {
+                let start_translate_now = start_translate && !snap.busy && !self.tr_url.trim().is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(!snap.busy, |ui| {
+                        ui.label("Движок:");
+                        ui.selectable_value(
+                            &mut self.tr_engine,
+                            "yandex".to_string(),
+                            "Яндекс (быстро, нейроголос)",
+                        )
+                        .on_hover_text(
+                            "Перевод и нейроозвучка как в Яндекс Браузере: качественный перевод, живые голоса, оригинальная речь не слышна",
+                        );
+                        ui.selectable_value(
+                            &mut self.tr_engine,
+                            "whisper".to_string(),
+                            "Whisper + Google (запасной)",
+                        )
+                        .on_hover_text(
+                            "Распознавание Whisper на этом ПК, перевод Google Translate и озвучка edge-tts / Google TTS. Дольше и требует скачивания модели Whisper",
+                        );
+                        ui.separator();
+                        ui.checkbox(
+                            &mut self.tr_dub,
+                            "Файл-дубляж (отдельный MP4 с русской дорожкой)",
+                        );
+                    });
+                });
+                let whisper = self.tr_engine == "whisper";
+                if whisper {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(!snap.busy, |ui| {
+                            ui.label("Модель Whisper:");
+                            ui.selectable_value(
+                                &mut self.tr_model,
+                                "turbo".to_string(),
+                                "turbo (качество)",
+                            );
+                            ui.selectable_value(
+                                &mut self.tr_model,
+                                "small".to_string(),
+                                "small (быстрее)",
+                            );
+                            ui.separator();
+                            ui.label("Голос:");
+                            for (voice, label) in crate::tts::VOICES {
+                                ui.selectable_value(
+                                    &mut self.tr_voice,
+                                    voice.to_string(),
+                                    label,
+                                );
+                            }
+                        });
+                    });
+                }
+                let hint = if whisper {
+                    "Результат: MP4 с двумя дорожками (Оригинал + Русский перевод) и субтитры .srt. \
+Голос — нейросетевой Microsoft (edge-tts), перевод — Google Translate; русский язык видео определяется автоматически. \
+При первом запуске скачиваются yt-dlp, ffmpeg, whisper.cpp (~21 МБ) и модель Whisper (548/466 МБ)."
+                } else {
+                    "Результат: MP4 с двумя дорожками (Оригинал + нейроозвучка Яндекса, без примеси оригинальной речи) и субтитры .srt, если Яндекс их отдал. \
+Движок Яндекс (как в Яндекс Браузере) переводит и озвучивает на своих серверах; при первом запуске скачиваются только yt-dlp и ffmpeg. \
+Если Яндекс недоступен, автоматически включится запасной вариант Whisper + Google."
+                };
+                ui.label(RichText::new(hint).weak().size(11.0));
+                if start_translate_now {
                     let options = TranslateOptions {
+                        engine: self.tr_engine.clone(),
                         model: self.tr_model.clone(),
                         voice: self.tr_voice.clone(),
                         dub_file: self.tr_dub,
@@ -1345,44 +1413,6 @@ impl ManagerApp {
                         options,
                     });
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(!snap.busy, |ui| {
-                        ui.label("Модель Whisper:");
-                        ui.selectable_value(
-                            &mut self.tr_model,
-                            "turbo".to_string(),
-                            "turbo (качество)",
-                        );
-                        ui.selectable_value(
-                            &mut self.tr_model,
-                            "small".to_string(),
-                            "small (быстрее)",
-                        );
-                        ui.separator();
-                        ui.label("Голос:");
-                        for (voice, label) in crate::tts::VOICES {
-                            ui.selectable_value(
-                                &mut self.tr_voice,
-                                voice.to_string(),
-                                label,
-                            );
-                        }
-                        ui.separator();
-                        ui.checkbox(
-                            &mut self.tr_dub,
-                            "Файл-дубляж (отдельный MP4 с русской дорожкой)",
-                        );
-                    });
-                });
-                ui.label(
-                    RichText::new(
-                        "Результат: MP4 с двумя дорожками (Оригинал + Русский перевод поверх тихого оригинала) и субтитры .srt. \
-Голос — нейросетевой Microsoft (edge-tts), перевод — Google Translate; русский язык видео определяется автоматически. \
-При первом запуске скачиваются yt-dlp, ffmpeg, whisper.cpp (~21 МБ) и модель Whisper (548/466 МБ).",
-                    )
-                    .weak()
-                    .size(11.0),
-                );
                 if snap.busy {
                     if let Some(tp) = &snap.translate_progress {
                         ui.add_space(4.0);

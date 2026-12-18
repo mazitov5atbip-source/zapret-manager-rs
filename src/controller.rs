@@ -425,10 +425,12 @@ impl Controller {
     }
 
     fn run_translate(&mut self, url: &str, options: &TranslateOptions) {
-        if self.config.settings.tr_model != options.model
+        if self.config.settings.tr_engine != options.engine
+            || self.config.settings.tr_model != options.model
             || self.config.settings.tr_voice != options.voice
             || self.config.settings.tr_dub_file != options.dub_file
         {
+            self.config.settings.tr_engine = options.engine.clone();
             self.config.settings.tr_model = options.model.clone();
             self.config.settings.tr_voice = options.voice.clone();
             self.config.settings.tr_dub_file = options.dub_file;
@@ -440,8 +442,9 @@ impl Controller {
         self.log(
             "INFO",
             &format!(
-                "Переводчик: запрос «{}» (модель {}, голос {}, дубляж: {})",
+                "Переводчик: запрос «{}» (движок {}, модель {}, голос {}, дубляж: {})",
                 url,
+                if options.engine == "whisper" { "whisper" } else { "yandex" },
                 options.model,
                 options.voice,
                 if options.dub_file { "да" } else { "нет" }

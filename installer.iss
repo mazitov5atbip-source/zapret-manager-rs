@@ -1,9 +1,9 @@
 ﻿; Inno Setup script for Zapret Manager RS (Rust).
-; Build: ISCC.exe /DMyAppVersion=0.3.3 installer.iss
+; Build: ISCC.exe /DMyAppVersion=0.4.0 installer.iss
 ; Optional: /DSourceExe=dist\ZapretManagerRS.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.3"
+  #define MyAppVersion "0.4.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "dist\ZapretManagerRS.exe"

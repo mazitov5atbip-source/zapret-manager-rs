@@ -22,6 +22,7 @@ mod ui;
 mod updater;
 mod util;
 mod winws;
+mod yandex;
 mod youtube;
 
 use std::path::PathBuf;
@@ -486,23 +487,54 @@ fn cmd_tts_test(out: &str, rest: &[String]) {
 
 fn cmd_translate(args: &[String]) {
     let Some(url) = args.first() else {
-        eprintln!("Использование: --translate <url> [turbo|small] [male|female] [dub]");
+        eprintln!(
+            "Использование: --translate <url> [yandex|whisper] [turbo|small] [male|female] [dub]"
+        );
         std::process::exit(2);
     };
     let mut options = TranslateOptions::default();
+    let mut engine_explicit = false;
     for arg in &args[1..] {
         match arg.as_str() {
-            "small" => options.model = "small".to_string(),
-            "turbo" => options.model = "turbo".to_string(),
-            "male" => options.voice = "ru-RU-DmitryNeural".to_string(),
-            "female" => options.voice = "ru-RU-SvetlanaNeural".to_string(),
+            "yandex" => {
+                options.engine = "yandex".to_string();
+                engine_explicit = true;
+            }
+            "whisper" => {
+                options.engine = "whisper".to_string();
+                engine_explicit = true;
+            }
+            "small" => {
+                options.model = "small".to_string();
+                if !engine_explicit {
+                    options.engine = "whisper".to_string();
+                }
+            }
+            "turbo" => {
+                options.model = "turbo".to_string();
+                if !engine_explicit {
+                    options.engine = "whisper".to_string();
+                }
+            }
+            "male" => {
+                options.voice = "ru-RU-DmitryNeural".to_string();
+                if !engine_explicit {
+                    options.engine = "whisper".to_string();
+                }
+            }
+            "female" => {
+                options.voice = "ru-RU-SvetlanaNeural".to_string();
+                if !engine_explicit {
+                    options.engine = "whisper".to_string();
+                }
+            }
             "dub" => options.dub_file = true,
             other => eprintln!("Неизвестный параметр: {}", other),
         }
     }
     println!(
-        "Перевод: {} (модель {}, голос {}, дубляж {})",
-        url, options.model, options.voice, options.dub_file
+        "Перевод: {} (движок {}, модель {}, голос {}, дубляж {})",
+        url, options.engine, options.model, options.voice, options.dub_file
     );
     let started = std::time::Instant::now();
     let mut last_stage = String::new();

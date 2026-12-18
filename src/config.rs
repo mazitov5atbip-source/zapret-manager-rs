@@ -40,6 +40,12 @@ pub struct Settings {
     pub excluded_sites: Vec<String>,
     pub log_level: String,
     pub log_keep_days: u64,
+    /// Переводчик YouTube: модель Whisper ("turbo" / "small").
+    pub tr_model: String,
+    /// Голос edge-tts (ru-RU-DmitryNeural / ru-RU-SvetlanaNeural).
+    pub tr_voice: String,
+    /// Дополнительно собирать файл с заменённой русской дорожкой (дубляж).
+    pub tr_dub_file: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +69,9 @@ impl Default for Settings {
             excluded_sites: Vec::new(),
             log_level: "INFO".to_string(),
             log_keep_days: 14,
+            tr_model: "turbo".to_string(),
+            tr_voice: crate::tts::DEFAULT_VOICE.to_string(),
+            tr_dub_file: false,
         }
     }
 }
@@ -121,6 +130,12 @@ impl Settings {
             "INFO".to_string()
         };
         self.log_keep_days = self.log_keep_days.clamp(1, 365);
+        if self.tr_model != "small" {
+            self.tr_model = "turbo".to_string();
+        }
+        if !crate::tts::VOICES.iter().any(|(v, _)| *v == self.tr_voice) {
+            self.tr_voice = crate::tts::DEFAULT_VOICE.to_string();
+        }
     }
 }
 
@@ -145,6 +160,8 @@ pub struct Config {
     pub last_update_check: String,
     pub settings: Settings,
     pub ratings: BTreeMap<String, Rating>,
+    /// Последний переведённый ролик (путь к video.mp4) для встроенного плеера.
+    pub last_translation: String,
 }
 
 impl Default for Config {
@@ -157,6 +174,7 @@ impl Default for Config {
             last_update_check: String::new(),
             settings: Settings::default(),
             ratings: BTreeMap::new(),
+            last_translation: String::new(),
         }
     }
 }

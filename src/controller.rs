@@ -16,6 +16,7 @@ use crate::config::{Config, Rating, Settings};
 use crate::paths;
 use crate::probes::{self, Report};
 use crate::strategies::{self, Strategy};
+use crate::translator::{self, TransEvent, TranslateOptions, TranslateProgress, TranslateResult};
 use crate::winws::WinwsManager;
 use crate::{autostart, bcu, diag, discord, lists, quic, selfupdate, updater, util};
 
@@ -82,6 +83,7 @@ pub enum Cmd {
     LaunchBcu,
     InstallDiscord,
     LaunchDiscord,
+    Translate { url: String, options: TranslateOptions },
     Quit,
 }
 
@@ -123,10 +125,21 @@ pub struct UiState {
     pub backups: Vec<String>,
     pub last_diagnostics: Option<String>,
     pub exit_requested: bool,
+    pub translate_progress: Option<TranslateProgress>,
+    pub translate_result: Option<TranslateResult>,
 }
 
 impl UiState {
     pub fn new(config: &Config) -> Self {
+        let translate_result = if !config.last_translation.is_empty()
+            && std::path::Path::new(&config.last_translation).is_file()
+        {
+            Some(TranslateResult::from_video(std::path::Path::new(
+                &config.last_translation,
+            )))
+        } else {
+            None
+        };
         Self {
             status: RunStatus::Idle,
             detail: "Инициализация…".to_string(),
@@ -157,6 +170,8 @@ impl UiState {
             backups: Vec::new(),
             last_diagnostics: None,
             exit_requested: false,
+            translate_progress: None,
+            translate_result,
         }
     }
 }
@@ -314,10 +329,15 @@ impl Controller {
                 st.logs.drain(0..excess);
             }
         }
+        self.write_log_file(level, message);
+    }
+
+    fn write_log_file(&mut self, level: &str, message: &str) {
         let threshold = level_rank(&self.config.settings.log_level);
         if level_rank(level) < threshold {
             return;
         }
+        let now = Local::now();
         let date = now.format("%Y%m%d").to_string();
         if self.log_date != date || self.log_file.is_none() {
             let _ = std::fs::create_dir_all(&self.logs_dir);
@@ -337,6 +357,100 @@ impl Controller {
                 message
             );
         }
+    }
+
+    fn run_translate(&mut self, url: &str, options: &TranslateOptions) {
+        if self.config.settings.tr_model != options.model
+            || self.config.settings.tr_voice != options.voice
+            || self.config.settings.tr_dub_file != options.dub_file
+        {
+            self.config.settings.tr_model = options.model.clone();
+            self.config.settings.tr_voice = options.voice.clone();
+            self.config.settings.tr_dub_file = options.dub_file;
+            let _ = self.config.save(&self.config_path);
+            if let Ok(mut st) = self.state.lock() {
+                st.settings = self.config.settings.clone();
+            }
+        }
+        self.log(
+            "INFO",
+            &format!(
+                "Переводчик: запрос «{}» (модель {}, голос {}, дубляж: {})",
+                url,
+                options.model,
+                options.voice,
+                if options.dub_file { "да" } else { "нет" }
+            ),
+        );
+        let state = self.state.clone();
+        let mut collected: Vec<(String, String)> = Vec::new();
+        let cancel_state = self.state.clone();
+        let cancel = move || {
+            cancel_state
+                .lock()
+                .map(|st| st.cancel_requested)
+                .unwrap_or(false)
+        };
+        let result = {
+            let mut emit = |ev: TransEvent| match ev {
+                TransEvent::Log(level, msg) => {
+                    collected.push((level.to_string(), msg.clone()));
+                    if let Ok(mut st) = state.lock() {
+                        st.logs.push(LogEntry {
+                            time: Local::now().format("%H:%M:%S").to_string(),
+                            level: level.to_string(),
+                            message: msg,
+                        });
+                        if st.logs.len() > 3000 {
+                            let excess = st.logs.len() - 2400;
+                            st.logs.drain(0..excess);
+                        }
+                    }
+                }
+                TransEvent::Stage {
+                    name,
+                    frac,
+                    detail,
+                } => {
+                    if let Ok(mut st) = state.lock() {
+                        st.translate_progress = Some(TranslateProgress {
+                            stage: name.to_string(),
+                            fraction: frac,
+                            detail,
+                        });
+                    }
+                }
+            };
+            translator::translate_url(url, options, &mut emit, &cancel)
+        };
+        if let Ok(mut st) = self.state.lock() {
+            st.translate_progress = None;
+        }
+        for (level, msg) in &collected {
+            self.write_log_file(level, msg);
+        }
+        match result {
+            Ok(res) => {
+                self.config.last_translation = res.video.clone();
+                let _ = self.config.save(&self.config_path);
+                if let Ok(mut st) = self.state.lock() {
+                    st.translate_result = Some(res.clone());
+                }
+                self.log("INFO", &format!("Перевод готов: {}", res.video));
+                self.notify("Видео переведено — можно смотреть здесь же");
+            }
+            Err(e) => {
+                let cancelled = e == translator::CANCELLED || e.contains("тменено");
+                if cancelled {
+                    self.log("WARN", "Перевод отменён пользователем");
+                    self.notify("Перевод отменён");
+                } else {
+                    self.log("ERROR", &format!("Перевод не удался: {}", e));
+                    self.notify("Перевод не удался — подробности в журнале");
+                }
+            }
+        }
+        self.reset_cancel();
     }
 
     fn notify(&mut self, text: &str) {
@@ -2563,6 +2677,13 @@ impl Controller {
                 self.set_busy(false);
             }
             Cmd::LaunchDiscord => self.launch_discord(),
+            Cmd::Translate { url, options } => {
+                self.reset_cancel();
+                self.set_busy(true);
+                self.set_busy_label("Перевод YouTube…");
+                self.run_translate(&url, &options);
+                self.set_busy(false);
+            }
         }
     }
 

@@ -14,6 +14,8 @@ use crate::config::Settings;
 use crate::controller::{Cmd, RunStatus, UiState};
 use crate::lists::{is_core_service_domain, normalize_site};
 use crate::paths;
+use crate::player::Player;
+use crate::translator::{self, TranslateOptions};
 
 pub struct TraySignals {
     pub show: AtomicBool,
@@ -34,6 +36,14 @@ pub struct ManagerApp {
     sites_msg: Option<String>,
     show_updates: bool,
     show_tools: bool,
+    show_translator: bool,
+    tr_url: String,
+    tr_model: String,
+    tr_voice: String,
+    tr_dub: bool,
+    player: Option<Player>,
+    player_loaded: Option<String>,
+    player_init_error: Option<String>,
     show_debug: bool,
     tray: Option<tray_icon::TrayIcon>,
     tray_signals: Arc<TraySignals>,
@@ -51,6 +61,10 @@ impl ManagerApp {
     ) -> Self {
         install_fonts(&cc.egui_ctx);
         let draft = state.lock().map(|s| s.settings.clone()).unwrap_or_default();
+        let tr_model = draft.tr_model.clone();
+        let tr_voice = draft.tr_voice.clone();
+        let tr_dub = draft.tr_dub_file;
+        let tr_url = String::new();
         let tray_signals = Arc::new(TraySignals {
             show: AtomicBool::new(false),
             quit: AtomicBool::new(false),
@@ -82,6 +96,14 @@ impl ManagerApp {
             sites_msg: None,
             show_updates: false,
             show_tools: false,
+            show_translator: std::env::args().any(|a| a == "--translator"),
+            tr_url,
+            tr_model,
+            tr_voice,
+            tr_dub,
+            player: None,
+            player_loaded: None,
+            player_init_error: None,
             show_debug: false,
             tray,
             tray_signals,
@@ -162,6 +184,13 @@ impl ManagerApp {
                     egui::ProgressBar::new(frac)
                         .text(format!("{}/{} · {}", index, total, name)),
                 );
+            } else if let Some(tp) = &snap.translate_progress {
+                let frac = tp.fraction.unwrap_or(0.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .animate(tp.fraction.is_none())
+                        .text(format!("{} — {}", tp.stage, tp.detail)),
+                );
             } else if let Some(dl) = &snap.download {
                 let frac = if dl.total > 0 {
                     (dl.received as f32 / dl.total as f32).clamp(0.0, 1.0)
@@ -223,6 +252,12 @@ impl ManagerApp {
                 .clicked()
             {
                 self.show_tools = !self.show_tools;
+            }
+            if ui
+                .selectable_label(self.show_translator, "Переводчик YouTube")
+                .clicked()
+            {
+                self.show_translator = !self.show_translator;
             }
             if ui
                 .add_enabled(!snap.busy, egui::Button::new("Диагностика"))
@@ -1209,6 +1244,176 @@ impl ManagerApp {
             });
         self.show_tools = open;
     }
+
+    // ------------------------------------------------------ переводчик YouTube
+
+    fn translator_window(&mut self, ctx: &egui::Context, snap: &UiState) {
+        // Подхватываем новый результат перевода в плеер.
+        if let Some(res) = &snap.translate_result {
+            if self.player_loaded.as_deref() != Some(res.video.as_str()) {
+                if self.player.is_none() && self.player_init_error.is_none() {
+                    match Player::new(translator::ffmpeg_path(), translator::ffprobe_path()) {
+                        Ok(p) => self.player = Some(p),
+                        Err(e) => {
+                            self.player_init_error = Some(format!("Плеер недоступен: {}", e))
+                        }
+                    }
+                }
+                if let Some(p) = self.player.as_mut() {
+                    match p.load(ctx, Path::new(&res.video), true) {
+                        Ok(()) => {
+                            self.player_loaded = Some(res.video.clone());
+                            self.player_init_error = None;
+                        }
+                        Err(e) => {
+                            self.player_loaded = Some(res.video.clone());
+                            self.player_init_error =
+                                Some(format!("Не удалось открыть видео: {}", e));
+                        }
+                    }
+                }
+            }
+        } else if self.player_loaded.is_some() {
+            if let Some(p) = self.player.as_mut() {
+                p.stop();
+            }
+            self.player_loaded = None;
+        }
+
+        let mut open = self.show_translator;
+        let tx = self.tx.clone();
+        let state_for_cancel = self.state.clone();
+        egui::Window::new("Переводчик YouTube")
+            .open(&mut open)
+            .resizable(true)
+            .default_size([1000.0, 780.0])
+            .default_pos([70.0, 30.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(900.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Ссылка на видео:").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tr_url)
+                            .hint_text("https://www.youtube.com/watch?v=...")
+                            .desired_width(540.0),
+                    );
+                    if ui
+                        .add_enabled(
+                            !snap.busy && !self.tr_url.trim().is_empty(),
+                            egui::Button::new(RichText::new("Перевести").strong()),
+                        )
+                        .clicked()
+                    {
+                        let options = TranslateOptions {
+                            model: self.tr_model.clone(),
+                            voice: self.tr_voice.clone(),
+                            dub_file: self.tr_dub,
+                        };
+                        let _ = tx.send(Cmd::Translate {
+                            url: self.tr_url.trim().to_string(),
+                            options,
+                        });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(!snap.busy, |ui| {
+                        ui.label("Модель Whisper:");
+                        ui.selectable_value(
+                            &mut self.tr_model,
+                            "turbo".to_string(),
+                            "turbo (качество)",
+                        );
+                        ui.selectable_value(
+                            &mut self.tr_model,
+                            "small".to_string(),
+                            "small (быстрее)",
+                        );
+                        ui.separator();
+                        ui.label("Голос:");
+                        for (voice, label) in crate::tts::VOICES {
+                            ui.selectable_value(
+                                &mut self.tr_voice,
+                                voice.to_string(),
+                                label,
+                            );
+                        }
+                        ui.separator();
+                        ui.checkbox(
+                            &mut self.tr_dub,
+                            "Файл-дубляж (отдельный MP4 с русской дорожкой)",
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Результат: MP4 с двумя дорожками (Оригинал + Русский перевод поверх тихого оригинала) и субтитры .srt. \
+Голос — нейросетевой Microsoft (edge-tts), перевод — Google Translate; русский язык видео определяется автоматически. \
+При первом запуске скачиваются yt-dlp, ffmpeg, whisper.cpp (~21 МБ) и модель Whisper (548/466 МБ).",
+                    )
+                    .weak()
+                    .size(11.0),
+                );
+                if snap.busy {
+                    if let Some(tp) = &snap.translate_progress {
+                        ui.add_space(4.0);
+                        let frac = tp.fraction.unwrap_or(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .animate(tp.fraction.is_none())
+                                    .text(format!("{} — {}", tp.stage, tp.detail)),
+                            );
+                            if ui.button("Отменить перевод").clicked() {
+                                if let Ok(mut st) = state_for_cancel.lock() {
+                                    st.cancel_requested = true;
+                                }
+                            }
+                        });
+                    }
+                }
+                if let Some(res) = &snap.translate_result {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Файл:").strong());
+                        ui.label(RichText::new(&res.video).monospace().size(11.5));
+                        if ui.button("Открыть папку").clicked() && !res.dir.is_empty() {
+                            paths::open_folder(Path::new(&res.dir));
+                        }
+                        if res.dub.is_some() {
+                            ui.label(
+                                RichText::new("(+ файл-дубляж video.dub.mp4)")
+                                    .weak()
+                                    .size(11.0),
+                            );
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                ui.separator();
+                if let Some(err) = &self.player_init_error {
+                    ui.colored_label(Color32::from_rgb(215, 70, 70), err);
+                }
+                if let Some(player) = self.player.as_mut() {
+                    player.update();
+                    player.ui(ui);
+                } else {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Видео появится здесь после перевода. Вставьте ссылку на YouTube и нажмите «Перевести».",
+                        )
+                        .weak(),
+                    );
+                }
+            });
+        if !open {
+            if let Some(p) = self.player.as_mut() {
+                p.pause();
+            }
+        }
+        self.show_translator = open;
+    }
 }
 
 impl eframe::App for ManagerApp {
@@ -1239,7 +1444,8 @@ impl eframe::App for ManagerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.request_repaint_after(Duration::from_millis(200));
+        let active_player = self.show_translator && self.player.is_some();
+        ctx.request_repaint_after(Duration::from_millis(if active_player { 16 } else { 200 }));
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             // Закрытие крестиком — прячем окно в трей (обход продолжает работать).
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1275,6 +1481,9 @@ impl eframe::App for ManagerApp {
         }
         if self.show_tools {
             self.tools_window(&ctx, &snap);
+        }
+        if self.show_translator {
+            self.translator_window(&ctx, &snap);
         }
     }
 }

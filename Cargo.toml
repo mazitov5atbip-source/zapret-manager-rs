@@ -1,14 +1,12 @@
-[package]
+﻿[package]
 name = "zapret-manager-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Zapret Manager RS — менеджер стратегий zapret (Rust, один exe)"
 
 [[bin]]
 name = "zapret-manager-rs"
 path = "src/main.rs"
-
-[build-dependencies]
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
@@ -23,6 +21,9 @@ tray-icon = { version = "0.28", default-features = false }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 winreg = "0.56"
 sha2 = "0.10"
+cpal = "0.18"
+tungstenite = { version = "0.30", features = ["native-tls"] }
+uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

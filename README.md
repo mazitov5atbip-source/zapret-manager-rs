@@ -1,6 +1,6 @@
 # Zapret Manager RS (Rust)
 
-Менеджер стратегий zapret для Windows: **один exe (~7 МБ)**, без Python. Использует уже установленную папку zapret (`winws.exe` / `winws2.exe`, `general*.bat`, `lists`, `lua`, `utils`); BCU и Discord скачиваются только по кнопке. Текущая версия — **0.2.0**.
+Менеджер стратегий zapret для Windows: **один exe (~8 МБ)**, без Python. Использует уже установленную папку zapret (`winws.exe` / `winws2.exe`, `general*.bat`, `lists`, `lua`, `utils`); BCU, Discord, yt-dlp, ffmpeg, whisper.cpp и модели скачиваются только по кнопке. Текущая версия — **0.3.0**.
 
 ## Установка
 
@@ -36,11 +36,20 @@
 - **Discord**: «Открыть Discord» (через `Update.exe --processStart Discord.exe`), если не установлен — «Установить Discord» (официальный установщик с discord.com, тихая установка).
 - **BCU (Bulk Crap Uninstaller)**: установка портативной сборки с GitHub в `%LOCALAPPDATA%\ZapretManagerRS\tools\BCUninstaller` (скачивание с прогрессом/отменой, проверка SHA-256, запуск, «Обновить», «Удалить»). Используется проверенный `BCUninstaller_6.2.0_portable.zip`: новый 6.3 публикуется только как `.7z` (100 МБ), а 7z-кодеки не поддерживаются встроенным распаковщиком.
 
+### Переводчик YouTube + встроенный плеер (0.3.0)
+- Кнопка **«Переводчик YouTube»** в панели инструментов (или запуск с аргументом `--translator`): вставляете ссылку → «Перевести». Конвейер: `yt-dlp.exe` (видео ≤720p, предпочтительно H.264/MP4) → `ffmpeg.exe` → `whisper.cpp` (`whisper-cli.exe`, CPU BLAS; модели `turbo` 547 МБ для качества или `small` 465 МБ для скорости) → перевод на русский (Google Translate `translate.googleapis.com`, запасные `clients5.google.com` и MyMemory) → нейроголос **edge-tts** (`ru-RU-DmitryNeural` / `ru-RU-SvetlanaNeural`, свой WebSocket-клиент на `tungstenite + native-tls`, без Python) → сборка ffmpeg.
+- Результат в `%LOCALAPPDATA%\ZapretManagerRS\translations\<дата-время>\`: `video.mp4` с **двумя аудиодорожками** («Оригинал» + «Русский перевод»: нейроголос поверх тихого оригинала, `language=rus`), субтитры `video.ru.srt` и `video.orig.srt`, опционально `video.dub.mp4` (русская дорожка вместо оригинала, галочка «Файл-дубляж»). Если видео уже на русском — перевод и озвучка пропускаются, сохраняется исходник и субтитры.
+- Подгонка озвучки под тайминг: каждая фраза синтезируется в своём окне; при нехватке времени сначала ускоряется сам голос (параметр `rate` edge-tts), затем `atempo` (до 1.6×), дорожка собирается по таймлайну и сводится с приглушённым оригиналом.
+- **Встроенный плеер** (в том же окне): кадры декодирует ffmpeg в RGBA-поток и egui рисует их текстурой, звук выводится через cpal (WASAPI); есть пауза/воспроизведение, перемотка слайдером и ±10 с, переключение дорожек «Оригинал»/«Русский», субтитры поверх видео (русские для русской дорожки, оригинальные для оригинала). Последний переведённый ролик открывается в плеере и после перезапуска приложения.
+- Прогресс по этапам, отмена («Отменить перевод» или «Отменить операцию» в сайдбаре), журнал этапов. При первом переводе автоматически скачиваются `yt-dlp.exe` (22 МБ), `ffmpeg/ffprobe` (114 МБ), `whisper.cpp` (21 МБ) и выбранная модель (465/547 МБ) в `tools\` (с прогрессом и зеркалом `hf-mirror.com` для моделей).
+- Ограничения: перевод только на русский; Google Translate и edge-tts — неофициальные бесплатные сервисы (возможны 429/блокировки, предусмотрены повторы и запасные endpoint'ы); для скачивания с YouTube нужен активный обход zapret; скорость Whisper на Ryzen 5 3600 (CPU): ~15 с на 19-секундный ролик (turbo) и ~5 с (small).
+
 ### Импорт из Python-версии
 - При первом запуске или если в config.json не хватает полей (старая сборка Rust), из `%LOCALAPPDATA%\ZapretManager\config.json` подтягиваются настройки (включая свои адреса, исключения, RuTracker, Force TCP, auto_update), рейтинги и последняя стратегия.
 
 ## Чего пока нет
 - YouTube через WARP/usque, прокси Telegram, редактирование `targets.txt`, Windows-всплывашки (уведомления — баннер в окне и тултип трея).
+- У переводчика: только русский язык перевода; перевод и озвучка требуют интернет (офлайн-перевод/piper не подключены); выбор разрешения/формата видео не настраивается (≤720p MP4).
 - BCU ставится версии 6.2 (не 6.3 — см. выше).
 
 ## Запуск
@@ -63,6 +72,10 @@ ZapretManagerRS.exe --version
 --bcu-check / --bcu-install / --bcu-remove / --bcu-info
 --discord-info
 --autostart-status / --autostart-on / --autostart-off
+--translate <url> [turbo|small] [male|female] [dub]   перевод видео из консоли (без GUI)
+--tts-test <out.mp3> [ru-RU-Voice] <текст>            проверка edge-tts
+--player-test <video.mp4> [секунды]                   проверка декодера/звука плеера (без окна)
+ZapretManagerRS.exe --translator                      запустить GUI сразу с окном переводчика
 ```
 
 ## Сборка
@@ -84,4 +97,4 @@ ZapretManagerRS.exe --version
 
 Результат — `dist\ZapretManagerRS-Setup-<версия>.exe`. Версия берётся из `Cargo.toml`.
 
-Зависимости: `eframe`/`egui` 0.38 (glow), `tray-icon` 0.28, `ureq` 2.12 + `native-tls` (Schannel), `zip` 0.6, `winreg`, `sha2`, `idna`, `regex`, `chrono`, `serde`, `windows-sys` 0.59. Exe статический (`crt-static`), DLL рядом не нужны.
+Зависимости: `eframe`/`egui` 0.38 (glow), `tray-icon` 0.28, `ureq` 2.12 + `native-tls` (Schannel), `cpal` 0.18 (WASAPI), `tungstenite` 0.30 + `native-tls` (edge-tts), `zip` 0.6, `winreg`, `sha2`, `idna`, `uuid`, `regex`, `chrono`, `serde`, `windows-sys` 0.59. Exe статический (`crt-static`), DLL рядом не нужны.

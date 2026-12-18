@@ -10,10 +10,14 @@ mod discord;
 mod lists;
 mod net;
 mod paths;
+mod player;
 mod probes;
 mod quic;
 mod selfupdate;
 mod strategies;
+mod translator;
+mod tts;
+mod tts_drm;
 mod ui;
 mod updater;
 mod util;
@@ -26,6 +30,8 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+
+use crate::translator::TranslateOptions;
 
 fn print_help() {
     println!(
@@ -442,6 +448,157 @@ fn cmd_autostart(action: &str) {
     }
 }
 
+fn cmd_tts_test(out: &str, rest: &[String]) {
+    let mut voice = tts::DEFAULT_VOICE.to_string();
+    let mut text_start = 0usize;
+    if let Some(first) = rest.first() {
+        if first.starts_with("ru-RU-") {
+            voice = first.clone();
+            text_start = 1;
+        }
+    }
+    let text = rest[text_start..].join(" ");
+    if text.trim().is_empty() {
+        eprintln!("Использование: --tts-test <out.mp3> [ru-RU-Voice] <текст>");
+        std::process::exit(2);
+    }
+    let started = std::time::Instant::now();
+    match tts::synthesize(&text, &voice, 0, 0, 0, 45) {
+        Ok(bytes) => {
+            if let Err(e) = std::fs::write(out, &bytes) {
+                eprintln!("Не удалось записать {}: {}", out, e);
+                std::process::exit(1);
+            }
+            println!(
+                "TTS OK: {} байт, голос {}, {:.1} с -> {}",
+                bytes.len(),
+                voice,
+                started.elapsed().as_secs_f32(),
+                out
+            );
+        }
+        Err(e) => {
+            eprintln!("TTS ошибка: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_translate(args: &[String]) {
+    let Some(url) = args.first() else {
+        eprintln!("Использование: --translate <url> [turbo|small] [male|female] [dub]");
+        std::process::exit(2);
+    };
+    let mut options = TranslateOptions::default();
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "small" => options.model = "small".to_string(),
+            "turbo" => options.model = "turbo".to_string(),
+            "male" => options.voice = "ru-RU-DmitryNeural".to_string(),
+            "female" => options.voice = "ru-RU-SvetlanaNeural".to_string(),
+            "dub" => options.dub_file = true,
+            other => eprintln!("Неизвестный параметр: {}", other),
+        }
+    }
+    println!(
+        "Перевод: {} (модель {}, голос {}, дубляж {})",
+        url, options.model, options.voice, options.dub_file
+    );
+    let started = std::time::Instant::now();
+    let mut last_stage = String::new();
+    let mut last_bucket = -1i32;
+    let mut emit = |ev: translator::TransEvent| match ev {
+        translator::TransEvent::Log(level, msg) => {
+            println!("[{}] {}", level, msg);
+        }
+        translator::TransEvent::Stage { name, frac, detail } => {
+            let bucket = frac.map(|f| (f * 20.0) as i32).unwrap_or(-1);
+            if last_stage != name || bucket != last_bucket {
+                last_stage = name.to_string();
+                last_bucket = bucket;
+                let pct = frac.map(|f| format!(" {:>3.0}%", f * 100.0)).unwrap_or_default();
+                println!("  … {}{} ({})", name, pct, detail);
+            }
+        }
+    };
+    let cancel = || false;
+    match translator::translate_url(url, &options, &mut emit, &cancel) {
+        Ok(res) => {
+            println!(
+                "ГОТОВО за {:.0} с: {}",
+                started.elapsed().as_secs_f32(),
+                res.video
+            );
+            println!("  субтитры RU: {}", res.srt_ru);
+            println!("  субтитры ORIG: {}", res.srt_orig);
+            if let Some(dub) = &res.dub {
+                println!("  дубляж: {}", dub);
+            }
+        }
+        Err(e) => {
+            eprintln!("ОШИБКА: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_player_test(file: &str, secs: f32) {
+    let ctx = egui::Context::default();
+    let mut player = match crate::player::Player::new(
+        crate::translator::ffmpeg_path(),
+        crate::translator::ffprobe_path(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("player: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = player.load(&ctx, std::path::Path::new(file), true) {
+        eprintln!("player load: {}", e);
+        std::process::exit(1);
+    }
+    let started = std::time::Instant::now();
+    let mut printed = 0;
+    while started.elapsed().as_secs_f32() < secs {
+        player.update();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        let (t, frames, playing, backlog) = player.stats();
+        if t as i32 / 2 > printed {
+            printed = t as i32 / 2;
+            println!(
+                "  t={:.2}s frames={} playing={} backlog={}",
+                t, frames, playing, backlog
+            );
+        }
+    }
+    let (t, frames, playing, backlog) = player.stats();
+    println!(
+        "play: t={:.2}s frames={} playing={} backlog={}",
+        t, frames, playing, backlog
+    );
+    player.pause();
+    let t1 = player.stats().0;
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    player.update();
+    let t2 = player.stats().0;
+    println!("pause check: t1={:.2} t2={:.2} (должны совпасть)", t1, t2);
+    player.seek(8.0);
+    player.toggle_play();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    player.update();
+    let (t3, f3, _, _) = player.stats();
+    println!("after seek(8.0)+play: t={:.2} frames={}", t3, f3);
+    if let Some(track) = Some(1usize) {
+        player.set_track(track);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    player.update();
+    let (t4, f4, p4, _) = player.stats();
+    println!("after switch to track 1: t={:.2} frames={} playing={}", t4, f4, p4);
+    player.stop();
+}
+
 fn run_gui() {
     if !paths::is_admin() {
         if paths::relaunch_as_admin() {
@@ -535,6 +692,22 @@ fn main() {
         Some("--autostart-status") => cmd_autostart("status"),
         Some("--autostart-on") => cmd_autostart("on"),
         Some("--autostart-off") => cmd_autostart("off"),
+        Some("--tts-test") => {
+            if let Some(out) = args.get(1) {
+                cmd_tts_test(out, &args[2..]);
+            } else {
+                eprintln!("Использование: --tts-test <out.mp3> [ru-RU-Voice] <текст>");
+            }
+        }
+        Some("--translate") => cmd_translate(&args[1..]),
+        Some("--player-test") => {
+            if let Some(file) = args.get(1) {
+                let secs = args.get(2).and_then(|s| s.parse::<f32>().ok()).unwrap_or(4.0);
+                cmd_player_test(file, secs);
+            } else {
+                eprintln!("Использование: --player-test <video.mp4> [секунды]");
+            }
+        }
         _ => run_gui(),
     }
 }

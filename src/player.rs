@@ -738,7 +738,7 @@ impl Player {
         }
     }
 
-    fn draw_subtitle(&self, painter: &egui::Painter, rect: egui::Rect) {
+    fn draw_subtitle(&self, painter: &egui::Painter, rect: egui::Rect, fullscreen: bool) {
         if !self.subtitles_on {
             return;
         }
@@ -751,49 +751,46 @@ impl Player {
         let Some((_, _, text)) = cues.iter().find(|(s, e, _)| t >= *s && t <= *e + 0.25) else {
             return;
         };
-        let lines = wrap_subtitle(text, 56);
+        // В полноэкранном режиме субтитры масштабируются под размер экрана.
+        let base = if fullscreen {
+            (rect.height() * 0.048).clamp(24.0, 46.0)
+        } else {
+            21.0
+        };
+        let line_h = base * 1.28;
+        let bottom_gap = if fullscreen { base * 0.65 } else { 14.0 };
+        let lines = wrap_subtitle(text, if fullscreen { 62 } else { 56 });
         let show: Vec<&String> = lines.iter().rev().take(3).collect();
         for (idx, line) in show.iter().enumerate() {
             let pos = egui::pos2(
                 rect.center().x,
-                rect.bottom() - 14.0 - idx as f32 * 26.0,
+                rect.bottom() - bottom_gap - idx as f32 * line_h,
             );
-            let shadow = egui::pos2(pos.x + 1.5, pos.y + 1.5);
+            let off = (base * 0.07).max(1.2);
+            let shadow = egui::pos2(pos.x + off, pos.y + off);
             painter.text(
                 shadow,
                 egui::Align2::CENTER_BOTTOM,
                 line.as_str(),
-                egui::FontId::proportional(21.0),
+                egui::FontId::proportional(base),
                 Color32::from_black_alpha(220),
             );
             painter.text(
                 pos,
                 egui::Align2::CENTER_BOTTOM,
                 line.as_str(),
-                egui::FontId::proportional(21.0),
+                egui::FontId::proportional(base),
                 Color32::WHITE,
             );
         }
     }
 
-    /// Рисует видео, субтитры и элементы управления.
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
-        if self.video_path.is_none() {
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(
-                    "Видео появится здесь после перевода. Вставьте ссылку на YouTube и нажмите «Перевести».",
-                )
-                .weak(),
-            );
-            return;
-        }
-        let avail = ui.available_width();
-        let w = avail.clamp(320.0, 960.0);
-        let h = w * (VH as f32) / (VW as f32);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(8, 8, 10));
+    fn paint_frame(&self, painter: &egui::Painter, rect: egui::Rect, fullscreen: bool) {
+        painter.rect_filled(
+            rect,
+            if fullscreen { 0.0 } else { 4.0 },
+            Color32::from_rgb(8, 8, 10),
+        );
         if let Some(tex) = self.texture.as_ref() {
             painter.image(
                 tex.id(),
@@ -802,32 +799,25 @@ impl Player {
                 Color32::WHITE,
             );
         }
-        self.draw_subtitle(&painter, rect);
-        if resp.clicked() {
-            self.toggle_play();
-        }
+        self.draw_subtitle(painter, rect, fullscreen);
+    }
 
-        if let Some(err) = &self.last_error {
-            ui.colored_label(Color32::from_rgb(215, 70, 70), err);
-        }
-
-        ui.add_space(4.0);
+    fn controls_ui(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> ControlEvent {
         let cur = self.current_time();
         let dur = self.duration.max(0.01);
-        let mut toggle = false;
-        let mut seek_to: Option<f64> = None;
-        let mut set_track: Option<usize> = None;
+        let mut ev = ControlEvent::default();
         ui.horizontal_wrapped(|ui| {
             let play_label = if self.playing() { "Пауза" } else { "Играть" };
             if ui
                 .button(egui::RichText::new(play_label).strong())
                 .clicked()
             {
-                toggle = true;
+                ev.toggle = true;
             }
             ui.label(format!("{} / {}", fmt_time(cur), fmt_time(self.duration)));
             let mut val = self.seek_drag.unwrap_or(cur).clamp(0.0, dur);
-            let slider_width = (ui.available_width() - 260.0).clamp(120.0, 340.0);
+            let max_slider = if fullscreen { 900.0 } else { 340.0 };
+            let slider_width = (ui.available_width() - 300.0).clamp(120.0, max_slider);
             let slider = ui.add_sized(
                 [slider_width, 18.0],
                 egui::Slider::new(&mut val, 0.0..=dur).show_value(false),
@@ -837,23 +827,23 @@ impl Player {
             }
             if slider.drag_stopped() {
                 if let Some(pos) = self.seek_drag.take() {
-                    seek_to = Some(pos);
+                    ev.seek = Some(pos);
                 }
             }
             if ui.button("-10 с").clicked() {
-                seek_to = Some((cur - 10.0).max(0.0));
+                ev.seek = Some((cur - 10.0).max(0.0));
             }
             if ui.button("+10 с").clicked() {
-                seek_to = Some((cur + 10.0).min(self.duration));
+                ev.seek = Some((cur + 10.0).min(self.duration));
             }
             ui.separator();
             if self.audio_tracks >= 2 {
                 ui.label("Дорожка:");
                 if ui.selectable_label(self.track == 0, "Оригинал").clicked() {
-                    set_track = Some(0);
+                    ev.track = Some(0);
                 }
                 if ui.selectable_label(self.track == 1, "Русский").clicked() {
-                    set_track = Some(1);
+                    ev.track = Some(1);
                 }
             } else {
                 ui.label(
@@ -866,17 +856,142 @@ impl Player {
                 );
             }
             ui.checkbox(&mut self.subtitles_on, "Субтитры");
+            if fullscreen {
+                if ui
+                    .button("Свернуть")
+                    .on_hover_text("Выйти из полноэкранного режима (Esc)")
+                    .clicked()
+                {
+                    ev.fullscreen = true;
+                }
+            } else if ui
+                .button("На весь экран")
+                .on_hover_text("Полноэкранный режим (F11, выход — Esc)")
+                .clicked()
+            {
+                ev.fullscreen = true;
+            }
         });
-        if toggle {
+        ev
+    }
+
+    fn apply_controls(&mut self, ev: &ControlEvent) {
+        if ev.toggle {
             self.toggle_play();
         }
-        if let Some(pos) = seek_to {
+        if let Some(pos) = ev.seek {
             self.seek(pos);
         }
-        if let Some(track) = set_track {
+        if let Some(track) = ev.track {
             self.set_track(track);
         }
     }
+
+    /// Рисует видео, субтитры и элементы управления в окне переводчика.
+    /// Возвращает true, если нажата кнопка «На весь экран».
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.video_path.is_none() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "Видео появится здесь после перевода. Вставьте ссылку на YouTube и нажмите «Перевести».",
+                )
+                .weak(),
+            );
+            return false;
+        }
+        let avail = ui.available_width();
+        let w = avail.clamp(320.0, 960.0);
+        let h = w * (VH as f32) / (VW as f32);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+        let painter = ui.painter_at(rect);
+        self.paint_frame(&painter, rect, false);
+        if resp.clicked() {
+            self.toggle_play();
+        }
+
+        if let Some(err) = &self.last_error {
+            ui.colored_label(Color32::from_rgb(215, 70, 70), err);
+        }
+
+        ui.add_space(4.0);
+        let ev = self.controls_ui(ui, false);
+        self.apply_controls(&ev);
+        ev.fullscreen
+    }
+
+    /// Полноэкранный режим: плеер занимает всё окно (само окно переводится в borderless
+    /// fullscreen в ManagerApp). Возвращает true, если пора выйти (Esc/кнопка «Свернуть»).
+    pub fn fullscreen_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.video_path.is_none() {
+            return true;
+        }
+        let mut exit = false;
+        egui::Panel::top("player_fs_top")
+            .frame(egui::Frame::NONE.fill(Color32::from_black_alpha(120)))
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Полноэкранный просмотр")
+                            .weak()
+                            .size(12.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("Выйти (Esc)")
+                            .on_hover_text("Вернуться в окно переводчика")
+                            .clicked()
+                        {
+                            exit = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+            });
+        egui::Panel::bottom("player_fs_controls")
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(14, 14, 18)))
+            .show(ui, |ui| {
+                ui.add_space(3.0);
+                let ev = self.controls_ui(ui, true);
+                self.apply_controls(&ev);
+                if ev.fullscreen {
+                    exit = true;
+                }
+                if let Some(err) = &self.last_error {
+                    ui.colored_label(Color32::from_rgb(215, 70, 70), err);
+                }
+                ui.add_space(3.0);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .show(ui, |ui| {
+                let area = ui.max_rect();
+                let aspect = VW as f32 / VH as f32;
+                let mut w = area.width();
+                let mut h = w / aspect;
+                if h > area.height() {
+                    h = area.height();
+                    w = h * aspect;
+                }
+                let rect = egui::Rect::from_center_size(area.center(), egui::vec2(w, h));
+                let resp = ui.allocate_rect(rect, egui::Sense::click());
+                let painter = ui.painter_at(rect);
+                self.paint_frame(&painter, rect, true);
+                if resp.clicked() {
+                    self.toggle_play();
+                }
+            });
+        exit
+    }
+}
+
+#[derive(Default)]
+struct ControlEvent {
+    toggle: bool,
+    seek: Option<f64>,
+    track: Option<usize>,
+    fullscreen: bool,
 }
 
 impl Drop for Player {

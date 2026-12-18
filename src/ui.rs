@@ -44,6 +44,7 @@ pub struct ManagerApp {
     player: Option<Player>,
     player_loaded: Option<String>,
     player_init_error: Option<String>,
+    player_fullscreen: bool,
     show_debug: bool,
     tray: Option<tray_icon::TrayIcon>,
     tray_signals: Arc<TraySignals>,
@@ -104,6 +105,7 @@ impl ManagerApp {
             player: None,
             player_loaded: None,
             player_init_error: None,
+            player_fullscreen: false,
             show_debug: false,
             tray,
             tray_signals,
@@ -1247,6 +1249,16 @@ impl ManagerApp {
 
     // ------------------------------------------------------ переводчик YouTube
 
+    /// Переключает полноэкранный режим плеера (borderless fullscreen окна приложения).
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.player_fullscreen == on {
+            return;
+        }
+        self.player_fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        ctx.request_repaint();
+    }
+
     fn translator_window(&mut self, ctx: &egui::Context, snap: &UiState) {
         // Подхватываем новый результат перевода в плеер.
         if let Some(res) = &snap.translate_result {
@@ -1283,6 +1295,7 @@ impl ManagerApp {
         let mut open = self.show_translator;
         let tx = self.tx.clone();
         let state_for_cancel = self.state.clone();
+        let mut enter_fullscreen = false;
         egui::Window::new("Переводчик YouTube")
             .open(&mut open)
             .resizable(true)
@@ -1291,13 +1304,26 @@ impl ManagerApp {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.set_min_width(900.0);
+                let mut start_translate = false;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Ссылка на видео:").strong());
-                    ui.add(
+                    let url_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.tr_url)
-                            .hint_text("https://www.youtube.com/watch?v=...")
-                            .desired_width(540.0),
+                            .hint_text("https://www.youtube.com/watch?v=... (можно без https://)")
+                            .desired_width(430.0),
                     );
+                    if url_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        start_translate = true;
+                    }
+                    if ui
+                        .button("Вставить")
+                        .on_hover_text("Вставить ссылку из буфера обмена (Ctrl+V)")
+                        .clicked()
+                    {
+                        url_resp.request_focus();
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
                     if ui
                         .add_enabled(
                             !snap.busy && !self.tr_url.trim().is_empty(),
@@ -1305,17 +1331,20 @@ impl ManagerApp {
                         )
                         .clicked()
                     {
-                        let options = TranslateOptions {
-                            model: self.tr_model.clone(),
-                            voice: self.tr_voice.clone(),
-                            dub_file: self.tr_dub,
-                        };
-                        let _ = tx.send(Cmd::Translate {
-                            url: self.tr_url.trim().to_string(),
-                            options,
-                        });
+                        start_translate = true;
                     }
                 });
+                if start_translate && !snap.busy && !self.tr_url.trim().is_empty() {
+                    let options = TranslateOptions {
+                        model: self.tr_model.clone(),
+                        voice: self.tr_voice.clone(),
+                        dub_file: self.tr_dub,
+                    };
+                    let _ = tx.send(Cmd::Translate {
+                        url: self.tr_url.trim().to_string(),
+                        options,
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.add_enabled_ui(!snap.busy, |ui| {
                         ui.label("Модель Whisper:");
@@ -1396,7 +1425,9 @@ impl ManagerApp {
                 }
                 if let Some(player) = self.player.as_mut() {
                     player.update();
-                    player.ui(ui);
+                    if player.ui(ui) {
+                        enter_fullscreen = true;
+                    }
                 } else {
                     ui.add_space(8.0);
                     ui.label(
@@ -1407,9 +1438,15 @@ impl ManagerApp {
                     );
                 }
             });
+        if enter_fullscreen {
+            self.set_fullscreen(ctx, true);
+        }
         if !open {
             if let Some(p) = self.player.as_mut() {
                 p.pause();
+            }
+            if self.player_fullscreen {
+                self.set_fullscreen(ctx, false);
             }
         }
         self.show_translator = open;
@@ -1444,11 +1481,15 @@ impl eframe::App for ManagerApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let active_player = self.show_translator && self.player.is_some();
+        let active_player =
+            (self.show_translator && self.player.is_some()) || self.player_fullscreen;
         ctx.request_repaint_after(Duration::from_millis(if active_player { 16 } else { 200 }));
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             // Закрытие крестиком — прячем окно в трей (обход продолжает работать).
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.player_fullscreen {
+                self.set_fullscreen(&ctx, false);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_to_tray = true;
             return;
@@ -1457,6 +1498,30 @@ impl eframe::App for ManagerApp {
             Ok(state) => state.clone(),
             Err(_) => return,
         };
+
+        let fs_key = ctx.input(|i| i.key_pressed(egui::Key::F11));
+        if self.player_fullscreen {
+            // Полноэкранный плеер: вместо основного интерфейса — только видео и управление.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || fs_key {
+                self.set_fullscreen(&ctx, false);
+                return;
+            }
+            let mut exit = !self.show_translator;
+            if !exit {
+                if let Some(player) = self.player.as_mut() {
+                    player.update();
+                    if player.fullscreen_ui(ui) {
+                        exit = true;
+                    }
+                } else {
+                    exit = true;
+                }
+            }
+            if exit {
+                self.set_fullscreen(&ctx, false);
+            }
+            return;
+        }
 
         egui::Panel::top("top").show(ui, |ui| self.top_ui(ui, &snap));
         egui::Panel::bottom("log_panel")
@@ -1484,6 +1549,13 @@ impl eframe::App for ManagerApp {
         }
         if self.show_translator {
             self.translator_window(&ctx, &snap);
+        }
+        // F11 — войти в полноэкранный просмотр, если открыт переводчик с видео.
+        if fs_key
+            && self.show_translator
+            && self.player.as_ref().map(|p| p.has_video()).unwrap_or(false)
+        {
+            self.set_fullscreen(&ctx, true);
         }
     }
 }
